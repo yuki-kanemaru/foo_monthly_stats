@@ -5,35 +5,6 @@ namespace fms
 {
 
     // -----------------------------------------------------------------------
-    // CRC64 – Jones polynomial (lightweight, no extra dependency)
-    // -----------------------------------------------------------------------
-    static uint64_t crc64(const char *data, size_t len)
-    {
-        static const uint64_t POLY = 0xad93d23594c935a9ULL;
-        uint64_t crc = 0;
-        for (size_t i = 0; i < len; ++i)
-        {
-            crc ^= static_cast<uint8_t>(data[i]);
-            for (int j = 0; j < 8; ++j)
-            {
-                if (crc & 1)
-                    crc = (crc >> 1) ^ POLY;
-                else
-                    crc >>= 1;
-            }
-        }
-        return crc;
-    }
-
-    static std::string pathToCrc(const char *path)
-    {
-        uint64_t v = crc64(path, strlen(path));
-        char buf[17];
-        snprintf(buf, sizeof(buf), "%016llx", (unsigned long long)v);
-        return buf;
-    }
-
-    // -----------------------------------------------------------------------
     // DbManager
     // -----------------------------------------------------------------------
 
@@ -109,6 +80,10 @@ namespace fms
         // Determine mode from period string length: 4=Year, 7=Month, 10=Day
         bool isDay = (period.size() == 10);
 
+        // DELETE と再集計を1トランザクションにまとめ、失敗時は元に戻す
+        sqlite3_exec(m_db, "BEGIN TRANSACTION;", nullptr, nullptr, nullptr);
+        bool ok = true;
+
         // 1. Delete existing monthly_count entries for this period
         {
             sqlite3_stmt *stmt = nullptr;
@@ -121,25 +96,37 @@ namespace fms
             {
                 // For year/month: period already has the right format for SUBSTR comparison
                 sqlite3_bind_text(stmt, 1, period.c_str(), -1, SQLITE_TRANSIENT);
-                sqlite3_step(stmt);
+                if (sqlite3_step(stmt) != SQLITE_DONE)
+                    ok = false;
                 sqlite3_finalize(stmt);
             }
+            else
+                ok = false;
         }
 
         // 2. Recalculate from play_log
+        //    - (ymd, track_crc) 単位で集計し、主キー重複で INSERT 全体が失敗しないようにする
+        //    - 曲情報はその日最後の記録（id 最大）の値を使う
+        //    - play_log は1再生につき「回数用(length=0)」と「時間用(length>0)」の2行を持つため、
+        //      回数は length=0 の行だけを数える
+        if (ok)
         {
             sqlite3_stmt *stmt = nullptr;
             const char *sql =
                 "INSERT INTO monthly_count(ymd, track_crc, path, title, artist, album, length_seconds, playcount, total_time_seconds)"
-                " SELECT strftime('%Y-%m-%d', datetime(played_at/1000, 'unixepoch', 'localtime')) AS ymd,"
-                "        track_crc, path, title, artist, album,"
-                "        MAX(length_seconds) AS length_seconds,"
-                "        COUNT(*) AS playcount,"
-                "        SUM(length_seconds) AS total_time_seconds"
-                " FROM play_log"
-                " WHERE strftime('%Y-%m-%d', datetime(played_at/1000, 'unixepoch', 'localtime'))"
-                "       LIKE ? ESCAPE '\\'"
-                " GROUP BY ymd, track_crc, path, title, artist, album";
+                " SELECT g.ymd, g.track_crc, l.path, l.title, l.artist, l.album,"
+                "        g.length_seconds, g.playcount, g.total_time_seconds"
+                " FROM (SELECT ymd, track_crc,"
+                "              MAX(length_seconds) AS length_seconds,"
+                "              SUM(CASE WHEN length_seconds = 0 THEN 1 ELSE 0 END) AS playcount,"
+                "              SUM(length_seconds) AS total_time_seconds,"
+                "              MAX(id) AS last_id"
+                "       FROM (SELECT id, track_crc, length_seconds,"
+                "                    strftime('%Y-%m-%d', datetime(played_at/1000, 'unixepoch', 'localtime')) AS ymd"
+                "             FROM play_log)"
+                "       WHERE ymd LIKE ? ESCAPE '\\'"
+                "       GROUP BY ymd, track_crc) g"
+                " JOIN play_log l ON l.id = g.last_id";
 
             if (sqlite3_prepare_v2(m_db, sql, -1, &stmt, nullptr) == SQLITE_OK)
             {
@@ -147,9 +134,22 @@ namespace fms
                 std::string pattern = isYear ? (period + "-%") : isDay ? period
                                                                        : (period + "-%");
                 sqlite3_bind_text(stmt, 1, pattern.c_str(), -1, SQLITE_TRANSIENT);
-                sqlite3_step(stmt);
+                if (sqlite3_step(stmt) != SQLITE_DONE)
+                    ok = false;
                 sqlite3_finalize(stmt);
             }
+            else
+                ok = false;
+        }
+
+        if (ok)
+        {
+            sqlite3_exec(m_db, "COMMIT;", nullptr, nullptr, nullptr);
+        }
+        else
+        {
+            FB2K_console_formatter() << "foo_monthly_stats: refreshPeriod failed, rolled back: " << sqlite3_errmsg(m_db);
+            sqlite3_exec(m_db, "ROLLBACK;", nullptr, nullptr, nullptr);
         }
     }
 
@@ -465,20 +465,30 @@ namespace fms
         if (dupCount > 0)
         {
             // Step 2: Remove old entries for duplicated groups
-            // Find which (title, artist, album) groups had duplicates
-            sqlite3_exec(m_db,
-                         "DELETE FROM monthly_count "
-                         " WHERE (title, artist, album) IN "
-                         "   (SELECT DISTINCT title, artist, album FROM monthly_count_temp);",
-                         nullptr, nullptr, nullptr);
+            // 重複のあった (ymd, title, artist, album) の行だけを削除する。
+            // ymd を条件に含めないと、重複のない別の日の同じ曲まで消えてしまう。
+            bool ok = sqlite3_exec(m_db,
+                                   "DELETE FROM monthly_count "
+                                   " WHERE (ymd, title, artist, album) IN "
+                                   "   (SELECT ymd, title, artist, album FROM monthly_count_temp);",
+                                   nullptr, nullptr, nullptr) == SQLITE_OK;
 
             // Step 3: Insert consolidated entries
-            sqlite3_exec(m_db,
-                         "INSERT INTO monthly_count "
-                         " SELECT ymd, track_crc, path, title, artist, album, "
-                         "        length_seconds, playcount, total_time_seconds"
-                         " FROM monthly_count_temp;",
-                         nullptr, nullptr, nullptr);
+            if (ok)
+                ok = sqlite3_exec(m_db,
+                                  "INSERT INTO monthly_count "
+                                  "  (ymd, track_crc, path, title, artist, album, length_seconds, playcount, total_time_seconds)"
+                                  " SELECT ymd, track_crc, path, title, artist, album, "
+                                  "        length_seconds, playcount, total_time_seconds"
+                                  " FROM monthly_count_temp;",
+                                  nullptr, nullptr, nullptr) == SQLITE_OK;
+
+            if (!ok)
+            {
+                FB2K_console_formatter() << "foo_monthly_stats: consolidate duplicates failed, rolled back: " << sqlite3_errmsg(m_db);
+                sqlite3_exec(m_db, "ROLLBACK;", nullptr, nullptr, nullptr);
+                return;
+            }
 
             // Step 4: Clear temp table
             sqlite3_exec(m_db, "DELETE FROM monthly_count_temp;", nullptr, nullptr, nullptr);

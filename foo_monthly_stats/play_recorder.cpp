@@ -25,6 +25,22 @@ namespace fms
         return crc;
     }
 
+    // 曲の識別キー。サブソングが 0 の場合は従来どおりパスのみ（既存データ互換）。
+    // 内部CUEなど同一ファイル内の別トラックはサブソング番号を加えて区別する。
+    static std::string make_track_crc(const char *path, t_uint32 subsong)
+    {
+        std::string key = path;
+        if (subsong != 0)
+        {
+            key += "|";
+            key += std::to_string(subsong);
+        }
+        uint64_t crcVal = crc64(key.c_str(), key.size());
+        char crcHex[17];
+        snprintf(crcHex, sizeof(crcHex), "%016llx", (unsigned long long)crcVal);
+        return crcHex;
+    }
+
     // PlaybackTimeTracker implementation
     metadb_handle_ptr PlaybackTimeTracker::s_current_track;
     double PlaybackTimeTracker::s_last_playback_time = 0.0;
@@ -40,12 +56,9 @@ namespace fms
             return;
 
         const char *path = track->get_path();
-        uint64_t crcVal = crc64(path, strlen(path));
-        char crcHex[17];
-        snprintf(crcHex, sizeof(crcHex), "%016llx", (unsigned long long)crcVal);
 
         TrackInfo ti;
-        ti.track_crc = crcHex;
+        ti.track_crc = make_track_crc(path, track->get_subsong_index());
         ti.path = path;
         ti.title = fi.meta_get("TITLE", 0) ? fi.meta_get("TITLE", 0) : "";
         ti.artist = fi.meta_get("ARTIST", 0) ? fi.meta_get("ARTIST", 0) : "";
@@ -123,15 +136,12 @@ namespace fms
             return;
         }
 
-        // Calculate CRC for track path
+        // Calculate CRC for track path (+ subsong)
         const char *path = p_item->get_path();
-        uint64_t crcVal = crc64(path, strlen(path));
-        char crcHex[17];
-        snprintf(crcHex, sizeof(crcHex), "%016llx", (unsigned long long)crcVal);
 
         // Build TrackInfo
         TrackInfo ti;
-        ti.track_crc = crcHex;
+        ti.track_crc = make_track_crc(path, p_item->get_subsong_index());
         ti.path = path;
         ti.title = fi.meta_get("TITLE", 0) ? fi.meta_get("TITLE", 0) : "";
         ti.artist = fi.meta_get("ARTIST", 0) ? fi.meta_get("ARTIST", 0) : "";

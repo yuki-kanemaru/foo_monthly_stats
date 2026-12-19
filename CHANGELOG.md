@@ -1,9 +1,23 @@
 # Release Notes
 
-## v1.6.1 - 2026-03-18
+## v1.7.0 - 2026-12-19
+
+### ✨ New Features
+
+- **Tracks inside a single-file album with an embedded cuesheet are now counted separately** (#4)
+  - The track key now includes the subsong index when it is not 0. Normal files keep the same key as before, so existing statistics are preserved
+  - Plays recorded before this version cannot be split, because the old play log has no subsong index
 
 ### 🐛 Bug Fixes
 
+- **The DLL version now matches the release version** (#3). The version is defined in `version.h`, and tag builds fail if it does not match the tag
+- **Statistics no longer disappear after restarting foobar2000** (#4)
+  - `removeDuplicates` deleted every row of a duplicated track, including rows from other days that were not duplicates. It now deletes only the duplicated rows of the same day, and rolls back on failure
+- **Reset (recalculate from play_log) is fixed**
+  - It no longer fails and loses the period's data when one track key has several titles
+  - Play counts are no longer doubled. Each play writes two rows to `play_log` (count and play time), and only the count row is now counted
+  - Deletion and recalculation run in one transaction
+  - Data lost by the v1.6.0 bug remains in `play_log`, so pressing Reset for the affected month restores it
 - **Fixed critical data loss bug on startup**: Resolved an issue where local music files would permanently disappear from the database when restarting foobar2000
   - Fixed the `removeDuplicates` routine which was incorrectly deleting all valid tracks (entries with title/artist/album metadata) instead of only targeting actual duplicates
   - Fixed a silent failure during database re-insertion caused by a column name typo (`canonical_crc` instead of `track_crc`), which previously resulted in permanent data loss for deleted entries
@@ -17,10 +31,24 @@
 
 ---
 
-## v1.6.1 - 2026-03-18（日本語）
+## v1.7.0 - 2026-12-19（日本語）
+
+### ✨ 新機能
+
+- **内部cuesheetを持つ1アルバム=1ファイルの曲を、曲ごとに別々に集計するようにしました**（#4）
+  - サブソング番号が0でない場合、曲の識別キーにサブソング番号を含めます。通常のファイルのキーは従来と同じなので、既存の集計はそのまま使えます
+  - これより前の再生ログにはサブソング番号がないため、過去の分は分割できません
 
 ### 🐛 バグ修正
 
+- **DLLのバージョン情報をリリースのバージョンに合わせました**（#3）。`version.h` で定義し、タグとずれている場合はタグのビルドが失敗します
+- **foobar2000を再起動すると集計が消える問題を修正しました**（#4）
+  - `removeDuplicates` が、重複した曲について、重複していない別の日の行まで削除していました。同じ日の重複行だけを削除するようにし、失敗時は元に戻します
+- **リセット（play_logからの再集計）を修正しました**
+  - 1つの識別キーに複数の曲名がある場合に失敗して、その期間のデータが消える問題を修正しました
+  - 再生回数が2倍になる問題を修正しました。1回の再生で `play_log` に回数用と再生時間用の2行が記録されるため、回数用の行だけを数えます
+  - 削除と再集計を1つのトランザクションで行います
+  - v1.6.0 の不具合で消えたデータは `play_log` に残っているので、該当する月でリセットを押すと復元できます
 - **起動時の深刻なデータ消失バグを修正**: foobar2000を再起動すると、ローカルの音楽ファイルがデータベースから永久に消えてしまう問題を解決しました
   - `removeDuplicates` （重複排除処理）が、真の重複データではなく、メタデータ（タイトル/アーティスト/アルバム）が揃っている全ての正常なトラックを誤って削除対象としていたロジックの欠陥を修正しました
   - データベースへの再挿入中に発生していた、カラム名のタイポ（`track_crc` ではなく `canonical_crc`）による静かなエラー（無視され結果的にデータが消失する問題）を修正しました

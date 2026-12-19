@@ -1,9 +1,10 @@
 #include "stdafx.h"
+#include "version.h"
 
 // Component declaration
 DECLARE_COMPONENT_VERSION(
     "Monthly Stats",
-    "1.4.0",
+    FMS_VERSION,
     "foo_monthly_stats\n"
     "Visualizes monthly play counts for foobar2000 1.6+\n"
     "License: BSD-2-Clause\n"

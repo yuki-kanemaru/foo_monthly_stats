@@ -3,6 +3,7 @@ name: Build foo_monthly_stats
 on:
   push:
     branches: [main, master]
+    tags: ['v*']
   pull_request:
     branches: [main, master]
   workflow_dispatch: # Allows manual trigger
@@ -16,6 +17,16 @@ jobs:
         uses: actions/checkout@v4
         with:
           submodules: recursive
+
+      - name: Check version matches tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $m = Select-String -Path foo_monthly_stats/version.h -Pattern '#define FMS_VERSION "([^"]+)"'
+          $ver = $m.Matches[0].Groups[1].Value
+          $tag = "${{ github.ref_name }}".TrimStart('v')
+          if ($ver -ne $tag) { Write-Error "version.h ($ver) does not match tag ($tag)"; exit 1 }
+          Write-Host "Version OK: $ver"
 
       - name: Install C++ Build Tools with ATL
         shell: powershell
