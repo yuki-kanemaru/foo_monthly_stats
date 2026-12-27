@@ -43,7 +43,12 @@ namespace fms
 
     // PlaybackTimeTracker implementation
     metadb_handle_ptr PlaybackTimeTracker::s_current_track;
-    double PlaybackTimeTracker::s_last_playback_time = 0.0;
+    ListenTimer PlaybackTimeTracker::s_timer;
+
+    static double clock_seconds()
+    {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
 
     // Helper function to record track playback time
     static void record_playback_time(metadb_handle_ptr track, double played_seconds, const char *source)
@@ -81,19 +86,24 @@ namespace fms
     void PlaybackTimeTracker::on_playback_new_track(metadb_handle_ptr track)
     {
         // Record previous track's playback time before switching
-        if (s_current_track.is_valid() && s_last_playback_time >= 1.0)
+        if (s_current_track.is_valid() && s_timer.seconds() >= 1.0)
         {
-            record_playback_time(s_current_track, s_last_playback_time, "on_playback_new_track");
+            record_playback_time(s_current_track, s_timer.seconds(), "on_playback_new_track");
         }
 
         // Switch to new track
         s_current_track = track;
-        s_last_playback_time = 0.0;
+        s_timer.start(clock_seconds());
     }
 
     void PlaybackTimeTracker::on_playback_time(double p_time)
     {
-        s_last_playback_time = p_time;
+        s_timer.tick(p_time, clock_seconds());
+    }
+
+    void PlaybackTimeTracker::on_playback_seek(double p_time)
+    {
+        s_timer.seek(p_time, clock_seconds());
     }
 
     void PlaybackTimeTracker::on_playback_stop(play_control::t_stop_reason reason)
@@ -103,21 +113,14 @@ namespace fms
         if (reason != play_control::stop_reason_starting_another)
         {
             // Record on complete stop (user stop, EOF without next track, shutdown)
-            record_playback_time(s_current_track, s_last_playback_time, "on_playback_stop");
+            record_playback_time(s_current_track, s_timer.seconds(), "on_playback_stop");
 
             // Clear state only when not transitioning to another track
             s_current_track.release();
-            s_last_playback_time = 0.0;
+            s_timer.start(clock_seconds());
         }
         // Note: When reason == stop_reason_starting_another, state is preserved
         // for on_playback_new_track to record the time before switching tracks
-    }
-
-    double PlaybackTimeTracker::get_played_time(metadb_handle_ptr track)
-    {
-        if (s_current_track.is_valid() && s_current_track == track)
-            return s_last_playback_time;
-        return 0.0;
     }
 
     void PlaybackStatsCollector::on_item_played(metadb_handle_ptr p_item)

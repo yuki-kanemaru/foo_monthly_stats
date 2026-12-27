@@ -1,5 +1,6 @@
 #pragma once
 #include "stdafx.h"
+#include "listen_timer.h"
 
 namespace fms
 {
@@ -18,27 +19,24 @@ namespace fms
     public:
         unsigned get_flags() override
         {
-            return flag_on_playback_new_track | flag_on_playback_time | flag_on_playback_stop;
+            return flag_on_playback_new_track | flag_on_playback_time | flag_on_playback_seek | flag_on_playback_stop;
         }
 
         void on_playback_new_track(metadb_handle_ptr track) override;
         void on_playback_time(double p_time) override;
+        void on_playback_seek(double p_time) override;
         void on_playback_stop(play_control::t_stop_reason reason) override;
 
         void on_playback_starting(play_control::t_track_command, bool) override {}
-        void on_playback_seek(double) override {}
         void on_playback_pause(bool) override {}
         void on_playback_edited(metadb_handle_ptr) override {}
         void on_playback_dynamic_info(const file_info &) override {}
         void on_playback_dynamic_info_track(const file_info &) override {}
         void on_volume_change(float) override {}
 
-        // Get actual played time for a specific track
-        static double get_played_time(metadb_handle_ptr track);
-
     private:
         static metadb_handle_ptr s_current_track;
-        static double s_last_playback_time;
+        static ListenTimer s_timer;
     };
 
     class PlaybackStatsCollector : public playback_statistics_collector

@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "dashboard_window.h"
 #include "report_exporter.h"
+#include "report_selection.h"
 #include "preferences.h"
 #include "resource.h"
 #include "i18n.h"
@@ -66,6 +67,7 @@ namespace fms
         SetDlgItemTextA(m_hWnd, IDC_BTN_MODE_TOGGLE, "Month");
         SetupListColumns();
         UpdatePeriodLabel();
+        SetupExportLimitCombo();
         UpdateExportFormatButton();
         Populate();
 
@@ -86,7 +88,13 @@ namespace fms
         KillTimer(1); // Stop any pending timer
         KillTimer(2); // Stop export status restoration timer
         KillTimer(3); // Stop export format toggle status restoration timer
-        s_instance = nullptr;
+        m_playback_callback.reset();
+        s_instance = nullptr; // the object deletes itself in OnFinalMessage
+    }
+
+    void DashboardWindow::OnFinalMessage(HWND)
+    {
+        delete this;
     }
 
     void DashboardWindow::OnTimer(UINT_PTR nIDEvent)
@@ -257,26 +265,62 @@ namespace fms
         if (selectedIndices.empty())
             return;
 
-        // Delete from database (in reverse order to maintain indices)
-        for (auto it = selectedIndices.rbegin(); it != selectedIndices.rend(); ++it)
+        // Copy first: a timer can refresh m_entries while the message box is open
+        const std::string period = m_period;
+        std::vector<MonthlyEntry> selected;
+        for (int index : selectedIndices)
         {
-            int index = *it;
             if (index >= 0 && index < static_cast<int>(m_entries.size()))
-            {
-                const auto &entry = m_entries[index];
-                DbManager::get().deleteEntry(entry.ymd, entry.track_crc);
-            }
+                selected.push_back(m_entries[index]);
         }
+
+        const std::wstring message =
+            L"Remove " + std::to_wstring(selected.size()) + L" selected track(s) from the statistics for " +
+            std::wstring(period.begin(), period.end()) +
+            L"?\n\nThe play history is kept. Reset recalculates the period and brings them back.";
+        if (MessageBoxW(message.c_str(), L"Monthly Stats", MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2) != IDOK)
+            return;
+
+        bool ok = true;
+        for (const auto &entry : selected)
+            ok = DbManager::get().deleteEntry(period, entry.track_crc) && ok;
 
         // Refresh the display
         Populate();
+        if (!ok)
+            SetStatus("Some tracks could not be removed. See the console for details.");
     }
 
     void DashboardWindow::OnReset(UINT, int, CWindow)
     {
         // Recalculate this period from play_log
-        DbManager::get().refreshPeriod(m_period, m_viewMode == YEAR);
+        const bool ok = DbManager::get().refreshPeriod(m_period, m_viewMode == YEAR);
         Populate();
+        if (!ok)
+            SetStatus("Reset failed; nothing was changed. See the console for details.");
+    }
+
+    void DashboardWindow::SetupExportLimitCombo()
+    {
+        CComboBox combo(GetDlgItem(IDC_COMBO_EXPORT_LIMIT));
+        const size_t current = normalizeTrackLimit(g_cfg_export_track_limit.get());
+        for (int choice : kTrackLimitChoices)
+        {
+            const std::wstring text = choice == 0 ? L"All" : std::to_wstring(choice);
+            const int idx = combo.AddString(text.c_str());
+            if (static_cast<size_t>(choice) == current)
+                combo.SetCurSel(idx);
+        }
+        // The resize helper shrinks the control to its closed height, so set the
+        // drop-down list size explicitly.
+        combo.SetMinVisible(static_cast<int>(std::size(kTrackLimitChoices)));
+    }
+
+    void DashboardWindow::OnExportLimitChanged(UINT, int, CWindow)
+    {
+        const int idx = CComboBox(GetDlgItem(IDC_COMBO_EXPORT_LIMIT)).GetCurSel();
+        if (idx >= 0 && idx < static_cast<int>(std::size(kTrackLimitChoices)))
+            g_cfg_export_track_limit = kTrackLimitChoices[idx];
     }
 
     void DashboardWindow::UpdateExportFormatButton()
@@ -287,6 +331,9 @@ namespace fms
             const char *btnText = m_exportFormatIsSmartphone ? "Export: Smartphone (1080x1980)" : "Export: Desktop";
             SetDlgItemTextA(m_hWnd, IDC_BTN_EXPORT_FORMAT, btnText);
         }
+        // The smartphone layout always lists the top 10 tracks
+        ::EnableWindow(GetDlgItem(IDC_STATIC_EXPORT_LIMIT), !m_exportFormatIsSmartphone);
+        ::EnableWindow(GetDlgItem(IDC_COMBO_EXPORT_LIMIT), !m_exportFormatIsSmartphone);
     }
 
     void DashboardWindow::OnToggleExportFormat(UINT, int, CWindow)
@@ -298,7 +345,7 @@ namespace fms
         // Update status message
         const char *statusMsg = m_exportFormatIsSmartphone
                                     ? "Smartphone (1080x1980px, Top 5/10)"
-                                    : "Desktop (full)";
+                                    : "Desktop";
         SetStatus(statusMsg);
 
         // Schedule restoration of normal status display after 3 seconds
@@ -323,7 +370,7 @@ namespace fms
         }
 
         // Append default filename (with _smartphone suffix if applicable)
-        std::string filenameSuffix = m_viewMode == MONTH ? m_period : ("year_" + m_period);
+        std::string filenameSuffix = m_viewMode == YEAR ? ("year_" + m_period) : m_period;
         if (m_exportFormatIsSmartphone)
             filenameSuffix += "_smartphone";
         std::wstring defaultName = pfc::stringcvt::string_wide_from_utf8(
@@ -344,43 +391,37 @@ namespace fms
 
         std::wstring htmlPath = htmlBuf;
 
-        // Collect album art for each entry (runs on main thread, SDK access allowed)
-        std::map<std::string, std::string> artMap = ReportExporter::collectArt(m_entries);
+        const size_t trackLimit = m_exportFormatIsSmartphone
+                                      ? kSmartphoneTrackLimit
+                                      : normalizeTrackLimit(g_cfg_export_track_limit.get());
+        const size_t artistLimit = m_exportFormatIsSmartphone ? kSmartphoneArtistLimit : kDesktopArtistLimit;
+
+        // Collect album art only for entries shown in the report (runs on main thread, SDK access allowed)
+        std::map<std::string, std::string> artMap =
+            ReportExporter::collectArt(entriesNeedingArt(m_entries, trackLimit, artistLimit));
 
         // Generate HTML (Desktop or Smartphone format)
-        std::string periodLabel = m_viewMode == MONTH ? ("Monthly Stats – " + m_period) : ("Yearly Stats – " + m_period);
-        std::string err = ReportExporter::exportHtml(periodLabel, m_entries, htmlPath, artMap, m_exportFormatIsSmartphone);
+        const char *periodName = m_viewMode == MONTH ? "Monthly" : m_viewMode == DAY ? "Daily"
+                                                                                : "Yearly";
+        std::string periodLabel = std::string(periodName) + " Stats – " + m_period;
+        std::string err = ReportExporter::exportHtml(periodLabel, m_entries, m_totalSeconds, htmlPath, artMap, m_exportFormatIsSmartphone, trackLimit);
         if (!err.empty())
         {
             SetStatus(err.c_str());
             return;
         }
 
-        // PNG generation disabled (HTML only)
-        // pfc::string8 chromePath = g_cfg_chrome_path.get();
-        // if (!chromePath.is_empty())
-        // {
-        //     std::wstring pngPath = htmlPath.substr(0, htmlPath.rfind(L'.')) + L".png";
-        //     err = ReportExporter::exportPng(chromePath.c_str(), htmlPath, pngPath);
-        //     if (!err.empty())
-        //     {
-        //         SetStatus(err.c_str());
-        //         return;
-        //     }
-        // }
-
-        // Calculate total time for export confirmation message
-        double totalSeconds = 0.0;
-        for (const auto &e : m_entries)
-        {
-            totalSeconds += e.total_time_seconds;
-        }
+        // Total time for the export confirmation message
+        const double totalSeconds = m_totalSeconds;
         int hours = static_cast<int>(totalSeconds / 3600);
         int minutes = static_cast<int>((totalSeconds - hours * 3600) / 60);
         int seconds = static_cast<int>(totalSeconds - hours * 3600 - minutes * 60);
 
         std::string formatStr = m_exportFormatIsSmartphone ? " (Smartphone format)" : " (Desktop format)";
-        std::string exportMsg = "Export succeeded." + formatStr + " (" + std::to_string(m_entries.size()) +
+        std::string countStr = std::to_string(m_entries.size());
+        if (trackLimit != 0 && trackLimit < m_entries.size())
+            countStr = std::to_string(trackLimit) + " of " + countStr;
+        std::string exportMsg = "Export succeeded." + formatStr + " (" + countStr +
                                 " tracks, " + std::to_string(hours) + "h " + std::to_string(minutes) + "m " + std::to_string(seconds) + "s)";
         SetStatus(exportMsg.c_str());
 
@@ -405,46 +446,8 @@ namespace fms
             m_sortAsc = false;
         }
 
-        auto &e = m_entries;
-        std::stable_sort(e.begin(), e.end(), [&](const MonthlyEntry &a, const MonthlyEntry &b)
-                         {
-        bool lt = false;
-        switch (m_sortCol) {
-            case 0: lt = false; break;                    // rank – keep order
-            case 1: lt = a.title  < b.title;  break;
-            case 2: lt = a.artist < b.artist; break;
-            case 3: lt = a.album  < b.album;  break;
-            case 4: lt = a.playcount < b.playcount; break;
-            case 5: lt = (a.playcount - a.prev_playcount) < (b.playcount - b.prev_playcount); break;
-            default: break;
-        }
-        return m_sortAsc ? lt : !lt; });
-
-        HWND hList = GetDlgItem(IDC_LIST_TRACKS);
-        ListView_DeleteAllItems(hList);
-        int i = 0;
-        for (auto &entry : m_entries)
-        {
-            LVITEMW lvi{};
-            lvi.mask = LVIF_TEXT;
-            lvi.iItem = i++;
-            std::wstring rank = std::to_wstring(i);
-            lvi.pszText = &rank[0];
-            ListView_InsertItem(hList, &lvi);
-
-            auto setCol = [&](int col, const std::string &txt)
-            {
-                std::wstring w = pfc::stringcvt::string_wide_from_utf8(txt.c_str());
-                ListView_SetItemText(hList, lvi.iItem, col, &w[0]);
-            };
-            std::string title_artist = entry.title + " – " + entry.artist;
-            setCol(1, title_artist);
-            setCol(2, entry.artist);
-            setCol(3, entry.album);
-            setCol(4, std::to_string(entry.playcount));
-            int64_t delta = entry.playcount - entry.prev_playcount;
-            setCol(5, (delta >= 0 ? "+" : "") + std::to_string(delta));
-        }
+        SortEntries();
+        FillList();
         return 0;
     }
 
@@ -505,11 +508,48 @@ namespace fms
             m_entries = DbManager::get().queryDay(m_period);
         else // YEAR
             m_entries = DbManager::get().queryYear(m_period);
+        m_totalSeconds = DbManager::get().queryTotalSeconds(m_period);
 
-        // Sort by playcount desc initially
-        std::sort(m_entries.begin(), m_entries.end(), [](const MonthlyEntry &a, const MonthlyEntry &b)
-                  { return a.playcount > b.playcount; });
+        SortEntries();
+        FillList();
 
+        // Display total listening time
+        const double totalSeconds = m_totalSeconds;
+        int hours = static_cast<int>(totalSeconds / 3600);
+        int minutes = static_cast<int>((totalSeconds - hours * 3600) / 60);
+        int seconds = static_cast<int>(totalSeconds - hours * 3600 - minutes * 60);
+
+        std::string statusText = "Tracks: " + std::to_string(m_entries.size()) +
+                                 " | Total Listening Time: " + std::to_string(hours) + "h " + std::to_string(minutes) + "m " + std::to_string(seconds) + "s";
+        SetStatus(statusText.c_str());
+    }
+
+    // Most played first, then by the clicked column
+    void DashboardWindow::SortEntries()
+    {
+        std::stable_sort(m_entries.begin(), m_entries.end(), [](const MonthlyEntry &a, const MonthlyEntry &b)
+                         { return a.playcount > b.playcount; });
+
+        auto &e = m_entries;
+        std::stable_sort(e.begin(), e.end(), [&](const MonthlyEntry &lhs, const MonthlyEntry &rhs)
+                         {
+        const MonthlyEntry &a = m_sortAsc ? lhs : rhs;
+        const MonthlyEntry &b = m_sortAsc ? rhs : lhs;
+        bool lt = false;
+        switch (m_sortCol) {
+            case 0: lt = false; break;                    // rank – most played first
+            case 1: lt = a.title  < b.title;  break;
+            case 2: lt = a.artist < b.artist; break;
+            case 3: lt = a.album  < b.album;  break;
+            case 4: lt = a.playcount < b.playcount; break;
+            case 5: lt = (a.playcount - a.prev_playcount) < (b.playcount - b.prev_playcount); break;
+            default: break;
+        }
+        return lt; });
+    }
+
+    void DashboardWindow::FillList()
+    {
         HWND hList = GetDlgItem(IDC_LIST_TRACKS);
         ListView_DeleteAllItems(hList);
 
@@ -537,20 +577,6 @@ namespace fms
             setCol(5, (delta >= 0 ? "+" : "") + std::to_string(delta));
             ++i;
         }
-
-        // Calculate and display total listening time
-        double totalSeconds = 0.0;
-        for (const auto &e : m_entries)
-        {
-            totalSeconds += e.total_time_seconds;
-        }
-        int hours = static_cast<int>(totalSeconds / 3600);
-        int minutes = static_cast<int>((totalSeconds - hours * 3600) / 60);
-        int seconds = static_cast<int>(totalSeconds - hours * 3600 - minutes * 60);
-
-        std::string statusText = "Tracks: " + std::to_string(m_entries.size()) +
-                                 " | Total Listening Time: " + std::to_string(hours) + "h " + std::to_string(minutes) + "m " + std::to_string(seconds) + "s";
-        SetStatus(statusText.c_str());
     }
 
     void DashboardWindow::UpdatePeriodLabel()
@@ -560,7 +586,7 @@ namespace fms
 
     void DashboardWindow::SetStatus(const char *msg)
     {
-        SetDlgItemTextA(m_hWnd, IDC_STATIC_STATUS, msg);
+        uSetDlgItemText(m_hWnd, IDC_STATIC_STATUS, msg);
     }
 
     // ---------------------------------------------------------------------------

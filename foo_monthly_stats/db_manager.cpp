@@ -1,5 +1,10 @@
-#include "stdafx.h"
+// Built without the precompiled header: shared with the unit tests.
 #include "db_manager.h"
+
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
 
 namespace fms
 {
@@ -9,6 +14,27 @@ namespace fms
     // -----------------------------------------------------------------------
 
     static DbManager g_instance;
+
+    static std::string columnText(sqlite3_stmt *stmt, int column)
+    {
+        const unsigned char *text = sqlite3_column_text(stmt, column);
+        return text ? reinterpret_cast<const char *>(text) : "";
+    }
+
+    static bool execSql(sqlite3 *db, const char *sql)
+    {
+        return sqlite3_exec(db, sql, nullptr, nullptr, nullptr) == SQLITE_OK;
+    }
+
+    // Commits, or rolls back if ok is false or the commit itself fails.
+    static bool finishTransaction(sqlite3 *db, bool ok, const char *what)
+    {
+        if (ok && execSql(db, "COMMIT;"))
+            return true;
+        dbLog(std::string("foo_monthly_stats: ") + what + " failed, rolled back: " + sqlite3_errmsg(db));
+        execSql(db, "ROLLBACK;");
+        return false;
+    }
 
     DbManager &DbManager::get() { return g_instance; }
 
@@ -24,17 +50,25 @@ namespace fms
         int rc = sqlite3_open(dbPath, &m_db);
         if (rc != SQLITE_OK)
         {
-            FB2K_console_formatter() << "foo_monthly_stats: sqlite3_open failed: " << sqlite3_errmsg(m_db);
+            dbLog(std::string("foo_monthly_stats: sqlite3_open failed: ") + sqlite3_errmsg(m_db));
             sqlite3_close(m_db);
             m_db = nullptr;
             return false;
         }
 
+        // Wait instead of failing at once when another program is using the database
+        sqlite3_busy_timeout(m_db, 3000);
+
         // Performance settings
         sqlite3_exec(m_db, "PRAGMA journal_mode=WAL;", nullptr, nullptr, nullptr);
         sqlite3_exec(m_db, "PRAGMA synchronous=NORMAL;", nullptr, nullptr, nullptr);
 
-        ensureSchema();
+        if (!ensureSchema())
+        {
+            sqlite3_close(m_db);
+            m_db = nullptr;
+            return false;
+        }
 
         m_running = true;
         m_thread = std::thread(&DbManager::workerThread, this);
@@ -72,16 +106,21 @@ namespace fms
         m_cv.notify_one();
     }
 
-    void DbManager::refreshPeriod(const std::string &period, bool isYear)
+    bool DbManager::refreshPeriod(const std::string &period, bool isYear)
     {
+        std::lock_guard<std::mutex> lock(m_dbMutex);
         if (!m_db)
-            return;
+            return false;
 
         // Determine mode from period string length: 4=Year, 7=Month, 10=Day
         bool isDay = (period.size() == 10);
 
         // DELETE と再集計を1トランザクションにまとめ、失敗時は元に戻す
-        sqlite3_exec(m_db, "BEGIN TRANSACTION;", nullptr, nullptr, nullptr);
+        if (!execSql(m_db, "BEGIN IMMEDIATE;"))
+        {
+            dbLog(std::string("foo_monthly_stats: refreshPeriod could not start: ") + sqlite3_errmsg(m_db));
+            return false;
+        }
         bool ok = true;
 
         // 1. Delete existing monthly_count entries for this period
@@ -109,6 +148,12 @@ namespace fms
         //    - 曲情報はその日最後の記録（id 最大）の値を使う
         //    - play_log は1再生につき「回数用(length=0)」と「時間用(length>0)」の2行を持つため、
         //      回数は length=0 の行だけを数える
+        //    - v1.0〜v1.2 は1再生を「時間用」の1行だけで記録していたので、その行は1行を1回と数える。
+        //      旧形式とみなすのは次のどちらか:
+        //        a) 旧スキーマからの移行時に user_version へ記録した id 以下の行
+        //        b) 移行済みのDB用: 最初の length=0 の行より前で、かつ v1.2.1 の公開
+        //           (2026-02-25 08:39:30 JST) より前の行。日時の条件がないと、新しいDBで
+        //           最初に飛ばした曲まで数えてしまう
         if (ok)
         {
             sqlite3_stmt *stmt = nullptr;
@@ -118,10 +163,14 @@ namespace fms
                 "        g.length_seconds, g.playcount, g.total_time_seconds"
                 " FROM (SELECT ymd, track_crc,"
                 "              MAX(length_seconds) AS length_seconds,"
-                "              SUM(CASE WHEN length_seconds = 0 THEN 1 ELSE 0 END) AS playcount,"
+                "              SUM(CASE WHEN length_seconds = 0"
+                "                OR id <= (SELECT user_version FROM pragma_user_version)"
+                "                OR (played_at < 1771976370000 AND id < COALESCE("
+                "                  (SELECT MIN(id) FROM play_log WHERE length_seconds = 0), 9223372036854775807))"
+                "              THEN 1 ELSE 0 END) AS playcount,"
                 "              SUM(length_seconds) AS total_time_seconds,"
                 "              MAX(id) AS last_id"
-                "       FROM (SELECT id, track_crc, length_seconds,"
+                "       FROM (SELECT id, track_crc, length_seconds, played_at,"
                 "                    strftime('%Y-%m-%d', datetime(played_at/1000, 'unixepoch', 'localtime')) AS ymd"
                 "             FROM play_log)"
                 "       WHERE ymd LIKE ? ESCAPE '\\'"
@@ -142,31 +191,49 @@ namespace fms
                 ok = false;
         }
 
-        if (ok)
-        {
-            sqlite3_exec(m_db, "COMMIT;", nullptr, nullptr, nullptr);
-        }
-        else
-        {
-            FB2K_console_formatter() << "foo_monthly_stats: refreshPeriod failed, rolled back: " << sqlite3_errmsg(m_db);
-            sqlite3_exec(m_db, "ROLLBACK;", nullptr, nullptr, nullptr);
-        }
+        return finishTransaction(m_db, ok, "refreshPeriod");
     }
 
-    void DbManager::deleteEntry(const std::string &ymd, const std::string &track_crc)
+    bool DbManager::deleteEntry(const std::string &period, const std::string &track_crc)
     {
+        std::lock_guard<std::mutex> lock(m_dbMutex);
         if (!m_db)
-            return;
+            return false;
 
         sqlite3_stmt *stmt = nullptr;
-        const char *sql = "DELETE FROM monthly_count WHERE ymd = ? AND track_crc = ?";
+        const char *sql =
+            "DELETE FROM monthly_count WHERE (ymd = ?1 OR ymd LIKE ?1 || '-%') AND track_crc = ?2";
+        bool ok = false;
         if (sqlite3_prepare_v2(m_db, sql, -1, &stmt, nullptr) == SQLITE_OK)
         {
-            sqlite3_bind_text(stmt, 1, ymd.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 1, period.c_str(), -1, SQLITE_TRANSIENT);
             sqlite3_bind_text(stmt, 2, track_crc.c_str(), -1, SQLITE_TRANSIENT);
-            sqlite3_step(stmt);
+            ok = sqlite3_step(stmt) == SQLITE_DONE;
             sqlite3_finalize(stmt);
         }
+        if (!ok)
+            dbLog(std::string("foo_monthly_stats: delete failed: ") + sqlite3_errmsg(m_db));
+        return ok;
+    }
+
+    double DbManager::queryTotalSeconds(const std::string &period)
+    {
+        std::lock_guard<std::mutex> lock(m_dbMutex);
+        if (!m_db)
+            return 0;
+
+        double total = 0;
+        sqlite3_stmt *stmt = nullptr;
+        const char *sql =
+            "SELECT SUM(total_time_seconds) FROM monthly_count WHERE ymd = ?1 OR ymd LIKE ?1 || '-%'";
+        if (sqlite3_prepare_v2(m_db, sql, -1, &stmt, nullptr) == SQLITE_OK)
+        {
+            sqlite3_bind_text(stmt, 1, period.c_str(), -1, SQLITE_TRANSIENT);
+            if (sqlite3_step(stmt) == SQLITE_ROW)
+                total = sqlite3_column_double(stmt, 0);
+            sqlite3_finalize(stmt);
+        }
+        return total;
     }
 
     void DbManager::workerThread()
@@ -185,11 +252,16 @@ namespace fms
                 item = m_queue.front();
                 m_queue.pop();
             }
-            insertPlay(item);
+            // Each attempt already waits for the busy timeout
+            bool saved = false;
+            for (int attempt = 0; attempt < 3 && !saved; ++attempt)
+                saved = insertPlay(item);
+            if (!saved)
+                dbLog("foo_monthly_stats: a play could not be saved: " + item.title);
         }
     }
 
-    void DbManager::ensureSchema()
+    bool DbManager::ensureSchema()
     {
         char *errmsg = nullptr;
 
@@ -209,8 +281,9 @@ namespace fms
                      nullptr, nullptr, &errmsg);
         if (errmsg)
         {
-            FB2K_console_formatter() << "foo_monthly_stats: play_log schema error: " << errmsg;
+            dbLog(std::string("foo_monthly_stats: play_log schema error: ") + errmsg);
             sqlite3_free(errmsg);
+            return false;
         }
 
         // Add missing columns to play_log (ignore errors if already exists)
@@ -222,6 +295,7 @@ namespace fms
         // -----------------------------------------------------------------------
         bool hasYmColumn = false;
         bool hasYmdColumn = false;
+        bool hasTotalTime = false; // missing in v1.0-v1.2
         {
             sqlite3_stmt *info = nullptr;
             if (sqlite3_prepare_v2(m_db, "PRAGMA table_info(monthly_count)", -1, &info, nullptr) == SQLITE_OK)
@@ -235,6 +309,8 @@ namespace fms
                         hasYmColumn = true;
                     if (strcmp(col, "ymd") == 0)
                         hasYmdColumn = true;
+                    if (strcmp(col, "total_time_seconds") == 0)
+                        hasTotalTime = true;
                 }
                 sqlite3_finalize(info);
             }
@@ -246,8 +322,18 @@ namespace fms
             // Migrate from old schema (ym TEXT PRIMARY KEY) to new (ymd TEXT)
             // Strategy: create new table, copy with ym||'-01', swap
             // ---------------------------------------------------------------
-            FB2K_console_formatter() << "foo_monthly_stats: migrating monthly_count schema (ym -> ymd) ...";
-            sqlite3_exec(m_db, "BEGIN TRANSACTION;", nullptr, nullptr, nullptr);
+            dbLog(std::string("foo_monthly_stats: migrating monthly_count schema (ym -> ymd) ..."));
+
+            // v1.0-v1.2 tables lack some of the columns copied below
+            sqlite3_exec(m_db, "ALTER TABLE monthly_count ADD COLUMN path TEXT NOT NULL DEFAULT ''", nullptr, nullptr, nullptr);
+            sqlite3_exec(m_db, "ALTER TABLE monthly_count ADD COLUMN length_seconds REAL NOT NULL DEFAULT 0", nullptr, nullptr, nullptr);
+            sqlite3_exec(m_db, "ALTER TABLE monthly_count ADD COLUMN total_time_seconds REAL NOT NULL DEFAULT 0", nullptr, nullptr, nullptr);
+
+            if (!execSql(m_db, "BEGIN IMMEDIATE;"))
+            {
+                dbLog(std::string("foo_monthly_stats: migration could not start: ") + sqlite3_errmsg(m_db));
+                return false;
+            }
 
             // Create new table with ymd column
             sqlite3_exec(m_db,
@@ -266,31 +352,39 @@ namespace fms
                          nullptr, nullptr, &errmsg);
             if (errmsg)
             {
-                FB2K_console_formatter() << "foo_monthly_stats: create new table error: " << errmsg;
+                dbLog(std::string("foo_monthly_stats: create new table error: ") + errmsg);
                 sqlite3_free(errmsg);
-                sqlite3_exec(m_db, "ROLLBACK;", nullptr, nullptr, nullptr);
+                execSql(m_db, "ROLLBACK;");
+                return false;
             }
             else
             {
-                // Copy data: ym (YYYY-MM) -> ymd (YYYY-MM-01)
-                sqlite3_exec(m_db,
-                             "INSERT OR IGNORE INTO monthly_count_new "
-                             " SELECT ym || '-01', track_crc,"
-                             "        COALESCE(path,''), title, artist, album,"
-                             "        COALESCE(length_seconds,0), playcount,"
-                             "        COALESCE(total_time_seconds,0)"
-                             " FROM monthly_count;",
-                             nullptr, nullptr, &errmsg);
-                if (errmsg)
+                // Copy data: ym (YYYY-MM) -> ymd (YYYY-MM-01).
+                // The old table is dropped only if every step succeeds.
+                // For v1.0-v1.2, remember which play_log rows use the old format (see refreshPeriod).
+                std::string markLegacy = "SELECT 1;";
+                if (!hasTotalTime)
                 {
-                    FB2K_console_formatter() << "foo_monthly_stats: copy data error: " << errmsg;
-                    sqlite3_free(errmsg);
+                    sqlite3_stmt *last = nullptr;
+                    if (sqlite3_prepare_v2(m_db, "SELECT COALESCE(MAX(id),0) FROM play_log", -1, &last, nullptr) == SQLITE_OK &&
+                        sqlite3_step(last) == SQLITE_ROW)
+                        markLegacy = "PRAGMA user_version=" + std::to_string(sqlite3_column_int(last, 0)) + ";";
+                    sqlite3_finalize(last);
                 }
-
-                sqlite3_exec(m_db, "DROP TABLE monthly_count;", nullptr, nullptr, nullptr);
-                sqlite3_exec(m_db, "ALTER TABLE monthly_count_new RENAME TO monthly_count;", nullptr, nullptr, nullptr);
-                sqlite3_exec(m_db, "COMMIT;", nullptr, nullptr, nullptr);
-                FB2K_console_formatter() << "foo_monthly_stats: schema migration complete";
+                const bool ok =
+                    execSql(m_db, markLegacy.c_str()) &&
+                    execSql(m_db,
+                            "INSERT OR IGNORE INTO monthly_count_new "
+                            " SELECT ym || '-01', track_crc,"
+                            "        COALESCE(path,''), title, artist, album,"
+                            "        COALESCE(length_seconds,0), playcount,"
+                            "        COALESCE(total_time_seconds,0)"
+                            " FROM monthly_count;") &&
+                    execSql(m_db, "DROP TABLE monthly_count;") &&
+                    execSql(m_db, "ALTER TABLE monthly_count_new RENAME TO monthly_count;");
+                if (!finishTransaction(m_db, ok, "schema migration"))
+                    return false;
+                dbLog("foo_monthly_stats: schema migration complete");
             }
         }
         else if (!hasYmColumn && !hasYmdColumn)
@@ -312,7 +406,7 @@ namespace fms
                          nullptr, nullptr, &errmsg);
             if (errmsg)
             {
-                FB2K_console_formatter() << "foo_monthly_stats: monthly_count schema error: " << errmsg;
+                dbLog(std::string("foo_monthly_stats: monthly_count schema error: ") + errmsg);
                 sqlite3_free(errmsg);
             }
         }
@@ -322,6 +416,9 @@ namespace fms
         sqlite3_exec(m_db, "ALTER TABLE monthly_count ADD COLUMN path TEXT NOT NULL DEFAULT ''", nullptr, nullptr, nullptr);
         sqlite3_exec(m_db, "ALTER TABLE monthly_count ADD COLUMN length_seconds REAL NOT NULL DEFAULT 0", nullptr, nullptr, nullptr);
         sqlite3_exec(m_db, "ALTER TABLE monthly_count ADD COLUMN total_time_seconds REAL NOT NULL DEFAULT 0", nullptr, nullptr, nullptr);
+
+        // Makes the previous-period lookup fast
+        execSql(m_db, "CREATE INDEX IF NOT EXISTS ix_mc_track ON monthly_count(track_crc, ymd);");
 
         // Create temporary table for deduplication (will be cleared after use)
         sqlite3_exec(m_db,
@@ -341,10 +438,28 @@ namespace fms
 
         // Remove duplicates on initialization (merge same titles by metadata)
         removeDuplicates();
+
+        // Refuse a database that cannot store plays (e.g. not an SQLite file)
+        const bool usable =
+            execSql(m_db, "SELECT track_crc, path, length_seconds, played_at FROM play_log LIMIT 0;") &&
+            execSql(m_db, "SELECT ymd, track_crc, path, length_seconds, playcount, total_time_seconds FROM monthly_count LIMIT 0;");
+        if (!usable)
+            dbLog(std::string("foo_monthly_stats: unusable database: ") + sqlite3_errmsg(m_db));
+        return usable;
     }
 
-    void DbManager::insertPlay(const TrackInfo &info)
+    // Writes play_log and monthly_count together, so they cannot disagree.
+    bool DbManager::insertPlay(const TrackInfo &info)
     {
+        std::lock_guard<std::mutex> lock(m_dbMutex);
+        if (!execSql(m_db, "BEGIN IMMEDIATE;"))
+        {
+            dbLog(std::string("foo_monthly_stats: could not start saving a play: ") + sqlite3_errmsg(m_db));
+            return false;
+        }
+        bool logged = false;
+        bool counted = false;
+
         // 1. Insert into play_log
         {
             sqlite3_stmt *stmt = nullptr;
@@ -359,7 +474,7 @@ namespace fms
                 sqlite3_bind_text(stmt, 5, info.album.c_str(), -1, SQLITE_TRANSIENT);
                 sqlite3_bind_double(stmt, 6, info.length_seconds);
                 sqlite3_bind_int64(stmt, 7, info.played_at);
-                sqlite3_step(stmt);
+                logged = sqlite3_step(stmt) == SQLITE_DONE;
                 sqlite3_finalize(stmt);
             }
         }
@@ -397,18 +512,19 @@ namespace fms
                 // total_time_seconds: actual played seconds (0 on item_played, real value on stop)
                 sqlite3_bind_double(stmt, 9, info.length_seconds);
                 int rc = sqlite3_step(stmt);
-                if (rc != SQLITE_DONE && rc != SQLITE_ROW)
+                counted = rc == SQLITE_DONE;
+                if (!counted)
                 {
-                    FB2K_console_formatter() << "foo_monthly_stats: monthly_count insert error: "
-                                             << sqlite3_errmsg(m_db) << " (ymd=" << ymd << ")";
+                    dbLog(std::string("foo_monthly_stats: monthly_count insert error: ") + sqlite3_errmsg(m_db) + " (ymd=" + ymd + ")");
                 }
                 sqlite3_finalize(stmt);
             }
             else
             {
-                FB2K_console_formatter() << "foo_monthly_stats: monthly_count prepare error: " << sqlite3_errmsg(m_db);
+                dbLog(std::string("foo_monthly_stats: monthly_count prepare error: ") + sqlite3_errmsg(m_db));
             }
         }
+        return finishTransaction(m_db, logged && counted, "saving a play");
     }
 
     void DbManager::removeDuplicates()
@@ -419,7 +535,8 @@ namespace fms
         // Detect and consolidate duplicate entries with same title/artist/album but different track_crc
         // This handles the case where files were moved/renamed and acquired different CRCs
 
-        sqlite3_exec(m_db, "BEGIN TRANSACTION;", nullptr, nullptr, nullptr);
+        if (!execSql(m_db, "BEGIN IMMEDIATE;"))
+            return;
 
         // Step 1: Create a temporary table with consolidated data
         sqlite3_exec(m_db, "DELETE FROM monthly_count_temp;", nullptr, nullptr, nullptr);
@@ -442,7 +559,7 @@ namespace fms
 
         if (sqlite3_exec(m_db, consolidateSql, nullptr, nullptr, nullptr) != SQLITE_OK)
         {
-            FB2K_console_formatter() << "foo_monthly_stats: consolidate duplicates error: " << sqlite3_errmsg(m_db);
+            dbLog(std::string("foo_monthly_stats: consolidate duplicates error: ") + sqlite3_errmsg(m_db));
             sqlite3_exec(m_db, "ROLLBACK;", nullptr, nullptr, nullptr);
             return;
         }
@@ -485,7 +602,7 @@ namespace fms
 
             if (!ok)
             {
-                FB2K_console_formatter() << "foo_monthly_stats: consolidate duplicates failed, rolled back: " << sqlite3_errmsg(m_db);
+                dbLog(std::string("foo_monthly_stats: consolidate duplicates failed, rolled back: ") + sqlite3_errmsg(m_db));
                 sqlite3_exec(m_db, "ROLLBACK;", nullptr, nullptr, nullptr);
                 return;
             }
@@ -493,31 +610,35 @@ namespace fms
             // Step 4: Clear temp table
             sqlite3_exec(m_db, "DELETE FROM monthly_count_temp;", nullptr, nullptr, nullptr);
 
-            FB2K_console_formatter() << "foo_monthly_stats: consolidated " << dupCount << " duplicate track entries";
+            dbLog(std::string("foo_monthly_stats: consolidated ") + std::to_string(dupCount) + " duplicate track entries");
         }
 
-        sqlite3_exec(m_db, "COMMIT;", nullptr, nullptr, nullptr);
+        finishTransaction(m_db, true, "consolidating duplicates");
     }
 
     std::vector<MonthlyEntry> DbManager::queryMonth(const std::string &ym)
     {
         std::vector<MonthlyEntry> result;
+        std::lock_guard<std::mutex> lock(m_dbMutex);
         if (!m_db)
             return result;
 
         // Aggregate daily rows into monthly totals
-        // Use correlated subquery for prev_playcount to avoid JOIN cross-multiplication
+        // Use correlated subquery for prev_playcount to avoid JOIN cross-multiplication.
+        // One row per track. With a single MAX(), SQLite takes the plain columns from the row
+        // holding the maximum, so a retagged track shows its latest tags.
         sqlite3_stmt *stmt = nullptr;
         const char *sql =
             "SELECT c.track_crc, c.path, c.title, c.artist, c.album,"
-            "       MAX(c.length_seconds) AS length_seconds,"
+            "       c.length_seconds,"
             "       SUM(c.playcount) AS playcount,"
             "       SUM(c.total_time_seconds) AS total_time_seconds,"
             "       COALESCE((SELECT SUM(p.playcount) FROM monthly_count p"
-            "                 WHERE p.track_crc = c.track_crc AND SUBSTR(p.ymd,1,7) = ?), 0) AS prev_pc"
+            "                 WHERE p.track_crc = c.track_crc AND SUBSTR(p.ymd,1,7) = ?), 0) AS prev_pc,"
+            "       MAX(c.ymd)"
             " FROM monthly_count c"
             " WHERE SUBSTR(c.ymd, 1, 7) = ?"
-            " GROUP BY c.track_crc, c.path, c.title, c.artist, c.album"
+            " GROUP BY c.track_crc"
             " HAVING SUM(c.playcount) > 0"
             " ORDER BY playcount DESC";
 
@@ -541,11 +662,11 @@ namespace fms
             {
                 MonthlyEntry e;
                 e.ymd = ym + "-01"; // representative date for monthly aggregate
-                e.track_crc = reinterpret_cast<const char *>(sqlite3_column_text(stmt, 0));
-                e.path = reinterpret_cast<const char *>(sqlite3_column_text(stmt, 1));
-                e.title = reinterpret_cast<const char *>(sqlite3_column_text(stmt, 2));
-                e.artist = reinterpret_cast<const char *>(sqlite3_column_text(stmt, 3));
-                e.album = reinterpret_cast<const char *>(sqlite3_column_text(stmt, 4));
+                e.track_crc = columnText(stmt, 0);
+                e.path = columnText(stmt, 1);
+                e.title = columnText(stmt, 2);
+                e.artist = columnText(stmt, 3);
+                e.album = columnText(stmt, 4);
                 e.length_seconds = sqlite3_column_double(stmt, 5);
                 e.playcount = sqlite3_column_int64(stmt, 6);
                 e.total_time_seconds = sqlite3_column_double(stmt, 7);
@@ -556,7 +677,7 @@ namespace fms
         }
         else
         {
-            FB2K_console_formatter() << "foo_monthly_stats: queryMonth prepare error: " << sqlite3_errmsg(m_db);
+            dbLog(std::string("foo_monthly_stats: queryMonth prepare error: ") + sqlite3_errmsg(m_db));
         }
         return result;
     }
@@ -564,6 +685,7 @@ namespace fms
     std::vector<MonthlyEntry> DbManager::queryDay(const std::string &ymd)
     {
         std::vector<MonthlyEntry> result;
+        std::lock_guard<std::mutex> lock(m_dbMutex);
         if (!m_db)
             return result;
 
@@ -606,12 +728,12 @@ namespace fms
             while (sqlite3_step(stmt) == SQLITE_ROW)
             {
                 MonthlyEntry e;
-                e.ymd = reinterpret_cast<const char *>(sqlite3_column_text(stmt, 0));
-                e.track_crc = reinterpret_cast<const char *>(sqlite3_column_text(stmt, 1));
-                e.path = reinterpret_cast<const char *>(sqlite3_column_text(stmt, 2));
-                e.title = reinterpret_cast<const char *>(sqlite3_column_text(stmt, 3));
-                e.artist = reinterpret_cast<const char *>(sqlite3_column_text(stmt, 4));
-                e.album = reinterpret_cast<const char *>(sqlite3_column_text(stmt, 5));
+                e.ymd = columnText(stmt, 0);
+                e.track_crc = columnText(stmt, 1);
+                e.path = columnText(stmt, 2);
+                e.title = columnText(stmt, 3);
+                e.artist = columnText(stmt, 4);
+                e.album = columnText(stmt, 5);
                 e.length_seconds = sqlite3_column_double(stmt, 6);
                 e.playcount = sqlite3_column_int64(stmt, 7);
                 e.total_time_seconds = sqlite3_column_double(stmt, 8);
@@ -626,21 +748,24 @@ namespace fms
     std::vector<MonthlyEntry> DbManager::queryYear(const std::string &year)
     {
         std::vector<MonthlyEntry> result;
+        std::lock_guard<std::mutex> lock(m_dbMutex);
         if (!m_db)
             return result;
 
         sqlite3_stmt *stmt = nullptr;
-        // Use subquery for prev_playcount to avoid double-counting from cross-JOIN
+        // Use subquery for prev_playcount to avoid double-counting from cross-JOIN.
+        // MAX(c.ymd) selects the latest tags, as in queryMonth.
         const char *sql =
             "SELECT c.track_crc, c.path, c.title, c.artist, c.album,"
-            "       MAX(c.length_seconds) AS length_seconds,"
+            "       c.length_seconds,"
             "       SUM(c.playcount) AS total_plays,"
             "       SUM(c.total_time_seconds) AS total_time,"
             "       COALESCE((SELECT SUM(p.playcount) FROM monthly_count p"
-            "                 WHERE p.track_crc = c.track_crc AND SUBSTR(p.ymd,1,4) = ?), 0) AS prev_total"
+            "                 WHERE p.track_crc = c.track_crc AND SUBSTR(p.ymd,1,4) = ?), 0) AS prev_total,"
+            "       MAX(c.ymd)"
             " FROM monthly_count c"
             " WHERE SUBSTR(c.ymd, 1, 4) = ?"
-            " GROUP BY c.track_crc, c.path, c.title, c.artist, c.album"
+            " GROUP BY c.track_crc"
             " HAVING SUM(c.playcount) > 0"
             " ORDER BY total_plays DESC";
 
@@ -654,11 +779,11 @@ namespace fms
             {
                 MonthlyEntry e;
                 e.ymd = year + "-01-01"; // Representative date for yearly aggregate
-                e.track_crc = reinterpret_cast<const char *>(sqlite3_column_text(stmt, 0));
-                e.path = reinterpret_cast<const char *>(sqlite3_column_text(stmt, 1));
-                e.title = reinterpret_cast<const char *>(sqlite3_column_text(stmt, 2));
-                e.artist = reinterpret_cast<const char *>(sqlite3_column_text(stmt, 3));
-                e.album = reinterpret_cast<const char *>(sqlite3_column_text(stmt, 4));
+                e.track_crc = columnText(stmt, 0);
+                e.path = columnText(stmt, 1);
+                e.title = columnText(stmt, 2);
+                e.artist = columnText(stmt, 3);
+                e.album = columnText(stmt, 4);
                 e.length_seconds = sqlite3_column_double(stmt, 5);
                 e.playcount = sqlite3_column_int64(stmt, 6);
                 e.total_time_seconds = sqlite3_column_double(stmt, 7);

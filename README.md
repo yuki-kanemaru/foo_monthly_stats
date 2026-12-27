@@ -40,7 +40,7 @@ A foobar2000 component that tracks and visualizes your music listening statistic
 
 ### Option 2: Build from Source
 
-See [BUILD.md](BUILD.md) for detailed build instructions.
+See [BUILD.md](foo_monthly_stats/BUILD.md) for detailed build instructions.
 
 **Note**: This project uses GitHub Actions for automated builds. You can get pre-built binaries from the Actions tab without setting up a local build environment.
 
@@ -54,35 +54,36 @@ Local build requirements:
 
 ### Opening the Dashboard
 
-1. In foobar2000, go to **View → Monthly Stats Dashboard**
+1. In foobar2000, go to **View → Monthly Stats...**
 2. The dashboard window displays your current month's statistics by default
 
 ### Navigating Statistics
 
 - **◀ / ▶ buttons**: Navigate to previous/next month, year, or day (depending on selected view)
-- **Day/Month/Year toggle**: Cycle through Daily → Monthly → Yearly views
+- **Day/Month/Year toggle**: Cycle through Monthly → Yearly → Daily views
 - **Day navigation**: Switch to Day view mode and navigate between days using Previous/Next arrows
-- **Reset button**: Reload statistics from the database
+- **Reset button**: Recalculate the displayed period from the play history. Tracks removed from that period come back
 - **Export button**: Generate HTML report with your statistics
 - **Export format**: Use "Export: format" button to toggle between Desktop and Smartphone (mobile-optimized) formats
+- **Tracks**: Choose how many of the most played tracks a Desktop report lists (10 / 25 / 50 / 100 / All). Fewer tracks make the export faster and the file smaller. Smartphone reports always list the top 10
 - **Remove Selected**: Select tracks to delete and click "Remove Selected" to remove from current period (original history preserved in database)
 
 ### Viewing Reports
 
 Exported HTML reports include:
 
-- Title with period (e.g., "Monthly Stats – 2026-02" or "Yearly Stats – 2026")
-- Total listening time summary
+- Title with period (e.g., "Daily Stats – 2026-02-14", "Monthly Stats – 2026-02" or "Yearly Stats – 2026")
+- Total listening time summary (including tracks you skipped)
 - Top Artists ranking with album artwork
-- Complete track listing with play counts and comparison to previous period
+- Track listing (all tracks, or the number you selected) with play counts and comparison to previous period
 - Beautiful gradient design optimized for sharing
 
 ## How It Works
 
 - **Playback Tracking**: The component uses foobar2000's `play_callback` API to monitor playback events
-- **Accurate Time Recording**: Records actual playback time (stops counting if you skip or pause)
+- **Accurate Time Recording**: Records the time you actually listened. Paused time and parts you seek past are not counted
 - **Background Processing**: Database operations run on a separate worker thread to avoid UI blocking
-- **Album Art Collection**: Extracts and converts album art to base64 JPEG for embedding in HTML reports
+- **Album Art Collection**: Extracts album art, shrinks it to at most 512 px, and converts it to base64 JPEG for embedding in HTML reports
 
 ## Technical Details
 
@@ -95,22 +96,24 @@ Exported HTML reports include:
 
 ## Database Schema
 
-The component stores data in `monthly_stats.db` located in your foobar2000 profile directory.
+The component stores data in `foo_monthly_stats.db` located in your foobar2000 profile directory.
 
 **Main Table: `monthly_count`**
 
-- `ym`: Year-Month (e.g., "2026-02")
-- `track_crc`: CRC32 hash of normalized track path
+- `ymd`: Date (e.g., "2026-02-14")
+- `track_crc`: CRC64 hash of the track path (plus the subsong index when it is not 0)
 - `path`: Original file path
 - `title`, `artist`, `album`: Metadata fields
 - `playcount`: Number of times played
-- `length_seconds`: Total playback time in seconds
+- `total_time_seconds`: Total playback time in seconds
+
+**`play_log`** keeps every recorded play. Reset rebuilds `monthly_count` from it.
 
 ## License
 
 This project includes code and libraries under various licenses:
 
-- **foobar2000 SDK**: See [sdk-license.txt](../sdk-license.txt)
+- **foobar2000 SDK**: See [sdk-license.txt](sdk-license.txt)
 - **SQLite**: Public Domain
 - **pugixml**: MIT License
 - **WTL**: Microsoft Public License
@@ -167,7 +170,7 @@ foobar2000用の月次・年次再生統計コンポーネントです。
 
 ### 方法2: ソースからビルド
 
-詳細なビルド手順は[BUILD.md](BUILD.md)を参照してください。
+詳細なビルド手順は[BUILD.md](foo_monthly_stats/BUILD.md)を参照してください。
 
 必要な環境:
 
@@ -179,35 +182,36 @@ foobar2000用の月次・年次再生統計コンポーネントです。
 
 ### ダッシュボードを開く
 
-1. foobar2000のメニューから **表示 → Monthly Stats Dashboard** を選択
+1. foobar2000のメニューから **表示 → Monthly Stats...** を選択
 2. ダッシュボードウィンドウに現在の月の統計が表示されます
 
 ### 統計を操作する
 
 - **◀ / ▶ ボタン**: 前月/次月、前年/次年、または前日/次日に移動（選択されたビューに応じて変動）
-- **Day/Month/Yearボタン**: 日次表示 → 月次表示 → 年次表示を循環
+- **Day/Month/Yearボタン**: 月次表示 → 年次表示 → 日次表示を循環
 - **日次ナビゲーション**: Day ビューモードに切り替え、前日/次日矢印で日付をナビゲート
-- **Resetボタン**: データベースから統計を再読み込み
+- **Resetボタン**: 表示中の期間を再生履歴から集計し直す。その期間から除去した曲も元に戻る
 - **Exportボタン**: HTMLレポートを生成
 - **Export形式**: "Export: format" ボタンで Desktop/Smartphone（モバイル最適化）形式を切り替え
-- **選択項目を除去**: 削除したいトラックを選択して「選択項目を除去」をクリック（元の履歴はデータベースに保持）
+- **Tracks（曲数）**: Desktop形式のレポートに載せる曲数を、再生回数の多い順に 10 / 25 / 50 / 100 / All（すべて）から選択。少ないほど出力が速く、ファイルも小さくなります。Smartphone形式は常に上位10曲です
+- **Remove Selected**: 削除したいトラックを選択して「Remove Selected」をクリックすると、表示中の期間から除去（元の履歴はデータベースに保持）
 
 ### レポートを表示する
 
 エクスポートされたHTMLレポートには以下が含まれます:
 
-- 期間のタイトル（例: "Monthly Stats – 2026-02" または "Yearly Stats – 2026"）
-- 総再生時間のサマリー
+- 期間のタイトル（例: "Daily Stats – 2026-02-14"、"Monthly Stats – 2026-02"、"Yearly Stats – 2026"）
+- 総再生時間のサマリー（途中で飛ばした曲も含む）
 - トップアーティストランキング（アルバムアートワーク付き）
-- 全トラックリスト（再生回数と前期比較付き）
+- トラックリスト（全曲または選択した曲数、再生回数と前期比較付き）
 - シェアに最適化された美しいグラデーションデザイン
 
 ## 動作原理
 
 - **再生トラッキング**: foobar2000の`play_callback` APIを使用して再生イベントを監視
-- **正確な時間記録**: 実際の再生時間を記録（スキップや一時停止時はカウント停止）
+- **正確な時間記録**: 実際に聴いた時間を記録（一時停止中と、シークで飛ばした部分は含まない）
 - **バックグラウンド処理**: データベース操作は別スレッドで実行しUIをブロックしない
-- **アルバムアート収集**: アルバムアートを抽出してbase64 JPEGに変換し、HTMLレポートに埋め込み
+- **アルバムアート収集**: アルバムアートを抽出し、最大512pxに縮小してbase64 JPEGに変換し、HTMLレポートに埋め込み
 
 ## 技術仕様
 
@@ -220,22 +224,24 @@ foobar2000用の月次・年次再生統計コンポーネントです。
 
 ## データベーススキーマ
 
-コンポーネントはfoobar2000プロファイルディレクトリ内の`monthly_stats.db`にデータを保存します。
+コンポーネントはfoobar2000プロファイルディレクトリ内の`foo_monthly_stats.db`にデータを保存します。
 
 **メインテーブル: `monthly_count`**
 
-- `ym`: 年月（例: "2026-02"）
-- `track_crc`: 正規化されたトラックパスのCRC32ハッシュ
+- `ymd`: 日付（例: "2026-02-14"）
+- `track_crc`: トラックパスのCRC64ハッシュ（サブソング番号が0以外の場合はそれも含む）
 - `path`: 元のファイルパス
 - `title`, `artist`, `album`: メタデータフィールド
 - `playcount`: 再生回数
-- `length_seconds`: 総再生時間（秒）
+- `total_time_seconds`: 総再生時間（秒）
+
+**`play_log`** にはすべての再生記録が残り、Resetはここから `monthly_count` を作り直します。
 
 ## ライセンス
 
 このプロジェクトには様々なライセンスのコードとライブラリが含まれています:
 
-- **foobar2000 SDK**: [sdk-license.txt](../sdk-license.txt)を参照
+- **foobar2000 SDK**: [sdk-license.txt](sdk-license.txt)を参照
 - **SQLite**: パブリックドメイン
 - **pugixml**: MITライセンス
 - **WTL**: Microsoft Public License

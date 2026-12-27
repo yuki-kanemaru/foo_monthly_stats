@@ -38,7 +38,7 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 
-$TestExe = "foo_monthly_stats\tests\_result\x64_Release\tests\foo_monthly_stats_tests.exe"
+$TestExe = "foo_monthly_stats\tests\_result\${Platform}_$Config\tests\foo_monthly_stats_tests.exe"
 if (Test-Path $TestExe) {
     & $TestExe "--reporter" "compact"
     if ($LASTEXITCODE -ne 0) {
@@ -46,13 +46,14 @@ if (Test-Path $TestExe) {
         exit 1
     }
 } else {
-    Write-Warning "Test executable not found at $TestExe"
+    Write-Error "Test executable not found at $TestExe"
+    exit 1
 }
 
 # Step 3: コンポーネント パッケージング
 Write-Host "`n=== Step 3: Packaging component ===" -ForegroundColor Green
 if (Test-Path "foo_monthly_stats\scripts\pack_component.py") {
-    python "foo_monthly_stats\scripts\pack_component.py" "--platform" "x64" "--configuration" "Release"
+    python "foo_monthly_stats\scripts\pack_component.py" "--platform" $Platform "--configuration" $Config
     if ($LASTEXITCODE -ne 0) {
         Write-Error "Packaging failed"
         exit 1
@@ -62,5 +63,5 @@ if (Test-Path "foo_monthly_stats\scripts\pack_component.py") {
 }
 
 Write-Host "`n=== Build Complete ===" -ForegroundColor Green
-Write-Host "DLL: foo_monthly_stats\_result\x64_Release\bin\foo_monthly_stats.dll"
+Write-Host "DLL: foo_monthly_stats\_result\${Platform}_$Config\bin\foo_monthly_stats.dll"
 Write-Host "Component: foo_monthly_stats\_result\foo_monthly_stats.fb2k-component"

@@ -200,9 +200,14 @@
     </ClCompile>
     <ClCompile Include="main.cpp" />
     <ClCompile Include="play_recorder.cpp" />
-    <ClCompile Include="db_manager.cpp" />
+    <ClCompile Include="db_manager.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="dashboard_window.cpp" />
     <ClCompile Include="report_exporter.cpp" />
+    <ClCompile Include="art_thumbnail.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="preferences.cpp" />
     <!-- Third-party: no PCH -->
     <ClCompile Include="third_party\sqlite\sqlite3.c">
@@ -220,9 +225,12 @@
     <ClInclude Include="resource.h" />
     <ClInclude Include="i18n.h" />
     <ClInclude Include="play_recorder.h" />
+    <ClInclude Include="listen_timer.h" />
     <ClInclude Include="db_manager.h" />
     <ClInclude Include="dashboard_window.h" />
     <ClInclude Include="report_exporter.h" />
+    <ClInclude Include="report_selection.h" />
+    <ClInclude Include="art_thumbnail.h" />
     <ClInclude Include="preferences.h" />
     <ClInclude Include="third_party\sqlite\sqlite3.h" />
     <ClInclude Include="third_party\pugixml\pugixml.hpp" />

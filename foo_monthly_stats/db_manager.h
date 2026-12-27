@@ -1,5 +1,16 @@
 #pragma once
-#include "stdafx.h"
+// Must stay independent of the foobar2000 SDK so the real code can be unit tested.
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <mutex>
+#include <queue>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <sqlite3.h>
 
 namespace fms
 {
@@ -36,8 +47,15 @@ namespace fms
     };
 
     // -----------------------------------------------------------------------
+    // Reports a database problem. Defined by the host: the foobar2000 console in the
+    // component, a stub in the unit tests.
+    // -----------------------------------------------------------------------
+    void dbLog(const std::string &message);
+
+    // -----------------------------------------------------------------------
     // DbManager – thread-safe SQLite wrapper
-    // All mutating operations are posted to a single worker thread.
+    // Plays are written by a worker thread; everything else runs on the caller's thread.
+    // m_dbMutex serializes all use of the connection.
     // -----------------------------------------------------------------------
     class DbManager
     {
@@ -57,14 +75,12 @@ namespace fms
 
         // Refresh a specific period by deleting and recalculating from play_log
         // period: "YYYY-MM" for month or "YYYY" for year
-        void refreshPeriod(const std::string &period, bool isYear);
+        // Returns false if nothing was changed because of an error.
+        bool refreshPeriod(const std::string &period, bool isYear);
 
-        // Delete a specific entry from monthly_count
-        void deleteEntry(const std::string &ymd, const std::string &track_crc);
-
-        // Remove duplicate entries in monthly_count (same title/artist/album with different paths)
-        // Consolidates entries with identical metadata into a single track_crc
-        void removeDuplicates();
+        // Delete a track from the given period of monthly_count.
+        // period: "YYYY", "YYYY-MM" or "YYYY-MM-DD". play_log is kept.
+        bool deleteEntry(const std::string &period, const std::string &track_crc);
 
         // Query monthly data synchronously (called on main thread for UI)
         std::vector<MonthlyEntry> queryMonth(const std::string &ym);
@@ -74,6 +90,10 @@ namespace fms
 
         // Query yearly data synchronously (aggregates all months in a year)
         std::vector<MonthlyEntry> queryYear(const std::string &year);
+
+        // Total listening time of a period in seconds, including tracks that were skipped
+        // before they counted as a play. period: same format as deleteEntry.
+        double queryTotalSeconds(const std::string &period);
 
         // Compute current "YYYY-MM" string
         static std::string currentYM();
@@ -89,13 +109,18 @@ namespace fms
 
     private:
         void workerThread();
-        void ensureSchema();
-        void insertPlay(const TrackInfo &info);
+        bool ensureSchema();
+        bool insertPlay(const TrackInfo &info);
+
+        // Remove duplicate entries in monthly_count (same title/artist/album with different paths)
+        // Consolidates entries with identical metadata into a single track_crc
+        void removeDuplicates();
 
         sqlite3 *m_db{nullptr};
         std::thread m_thread;
         std::queue<TrackInfo> m_queue;
-        std::mutex m_mutex;
+        std::mutex m_mutex;   // guards m_queue
+        std::mutex m_dbMutex; // guards m_db; never taken while holding m_mutex
         std::condition_variable m_cv;
         std::atomic<bool> m_running{false};
         bool m_opened{false};

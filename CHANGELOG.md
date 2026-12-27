@@ -1,5 +1,75 @@
 # Release Notes
 
+## v1.8.0 - 2026-12-27
+
+### ✨ New Features
+
+- **You can now choose how many tracks a Desktop HTML report lists** (10 / 25 / 50 / 100 / All)
+  - Select it next to the export format button in the dashboard. The choice is remembered, and the default is All, as before
+  - A limited report lists the most played tracks. Total listening time and Top Artists still cover the whole period
+
+### ⚡ Improvements
+
+- Album art is now collected only for the tracks and artists shown in the report, so limited reports and Smartphone reports export faster
+- Album art is shrunk to at most 512 px before it is embedded, which makes reports much smaller, including All
+- Exporting is faster when files were moved or have no art: the library is now read once per export instead of up to three times per track
+
+### 🔄 Changes to the Statistics
+
+- **Playback time is now the time you actually listened.** Before, the last playback position was recorded, so seeking to the end counted as the whole track. Existing records are not changed
+- **Total listening time now includes tracks you skipped** before they counted as a play, so totals of past periods can increase slightly
+- **A track whose tags changed during a period is now shown as one row** with its latest tags, and its comparison with the previous period is correct. Play counts do not change, but rankings can
+- Removed three settings that had no effect: Artwork Size, Auto Report and chrome-headless.exe
+
+### 🐛 Bug Fixes
+
+- Reports exported from the Day view are now titled "Daily Stats" and no longer named `report_year_...`
+- **Updating directly from v1.0-v1.2 no longer erases the statistics**, and a failed migration now leaves the old data untouched
+- **Reset no longer drops plays recorded by v1.0-v1.2**
+- **Remove Selected now works in the Month and Year views.** It removes the track from the whole displayed period, after a confirmation. Before, only plays on the first day of the period were removed
+- Plays are no longer lost when another program briefly locks the database, and pressing Reset while a play is being saved no longer counts it twice
+- A message is shown if the database cannot be opened
+- The dashboard stays responsive with a long history, and keeps the selected sort order when it refreshes
+- Tracks without album art no longer break the layout of the HTML report
+- The license shown in the component information is now MIT, matching the README and LICENSE
+
+---
+
+## v1.8.0 - 2026-12-27（日本語）
+
+### ✨ 新機能
+
+- **Desktop形式のHTMLレポートに載せる曲数を選べるようにしました**（10 / 25 / 50 / 100 / All）
+  - ダッシュボードの出力形式ボタンの隣で選択します。選択は保存され、初期値は従来と同じAll（すべて）です
+  - 曲数を絞ると、再生回数の多い順に出力します。総再生時間とTop Artistsは、絞った場合も期間全体の集計です
+
+### ⚡ 改善
+
+- アルバムアートを、レポートに表示する曲とアーティストの分だけ取得するようにしました。曲数を絞ったレポートとSmartphone形式の出力が速くなります
+- 埋め込む前にアルバムアートを最大512pxに縮小するようにしました。Allを含め、レポートのファイルサイズが大幅に小さくなります
+- 移動済みのファイルやアートのない曲が多い場合の出力を速くしました。ライブラリの読み取りを、1曲につき最大3回から、出力ごとに1回に減らしました
+
+### 🔄 集計の変更
+
+- **再生時間を、実際に聴いた時間で記録するようにしました**。以前は最後の再生位置を記録していたため、曲の終わりまでシークすると全部聴いた扱いになっていました。過去の記録は変わりません
+- **総再生時間に、途中で飛ばした曲の時間も含めるようにしました**。過去の期間の合計も少し増えることがあります
+- **期間の途中でタグを変えた曲を、最新のタグで1行にまとめるようにしました**。前期比も正しくなります。再生回数は変わりませんが、順位が変わることがあります
+- 機能していなかった設定（Artwork Size、Auto Report、chrome-headless.exe）を削除しました
+
+### 🐛 バグ修正
+
+- 日別表示から出力したレポートの見出しが「Yearly Stats」、ファイル名が `report_year_...` になる問題を修正しました
+- **v1.0〜v1.2から直接更新すると集計が消える問題を修正しました**。移行に失敗した場合も、元のデータを残します
+- **Resetすると、v1.0〜v1.2で記録した再生が集計から消える問題を修正しました**
+- **月表示・年表示でもRemove Selectedが正しく動くようにしました**。確認のうえ、表示中の期間全体からその曲を除去します。以前は期間の初日の分しか消えませんでした
+- 他のプログラムがデータベースを一時的にロックしていても、再生記録が失われないようにしました。再生の保存中にResetを押すと二重に数えることがある問題も修正しました
+- データベースを開けない場合に、メッセージを表示するようにしました
+- 履歴が多い場合のダッシュボードの表示を速くしました。自動更新の後も、選んだ並び順を保ちます
+- アルバムアートのない曲があると、HTMLレポートの配置が崩れる問題を修正しました
+- コンポーネント情報のライセンス表記を、READMEとLICENSEに合わせてMITに直しました
+
+---
+
 ## v1.7.0 - 2026-12-19
 
 ### ✨ New Features

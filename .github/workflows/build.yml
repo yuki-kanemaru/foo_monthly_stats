@@ -45,6 +45,15 @@ jobs:
         run: |
           msbuild foo_monthly_stats.vcxproj /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v143 /nologo /v:minimal
 
+      - name: Build and run tests
+        working-directory: foo_monthly_stats
+        shell: pwsh
+        run: |
+          msbuild tests\tests.vcxproj /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v143 /nologo /v:minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & tests\_result\x64_Release\tests\foo_monthly_stats_tests.exe --reporter compact
+          exit $LASTEXITCODE
+
       - name: Upload component package
         uses: actions/upload-artifact@v4
         with:

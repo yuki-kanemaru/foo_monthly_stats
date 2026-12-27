@@ -6,8 +6,7 @@ namespace fms
 {
 
     // report_exporter.h
-    // Generates an HTML report (with Bootstrap 5) from monthly data,
-    // and optionally a PNG screenshot using chrome-headless.exe.
+    // Generates an HTML report from the statistics of one period.
 
     class ReportExporter
     {
@@ -18,29 +17,21 @@ namespace fms
         static std::map<std::string, std::string> collectArt(
             const std::vector<MonthlyEntry> &entries);
 
-        // Export HTML to the given path and optionally create PNG via Chrome headless.
+        // Export HTML to the given path.
+        // totalSeconds: listening time of the whole period.
         // artMap: optional map of track_crc -> base64 JPEG data URI for album art thumbnails.
         // isSmartphone: if true, generates a 1080x1980px smartphone-optimized HTML (Top 5 artists, Top 10 tracks)
+        // trackLimit: desktop only; number of most played tracks to list (0 = all, in the given order).
+        // Totals and the artist ranking always cover all entries.
         // Returns an empty string on success, or an error message on failure.
         static std::string exportHtml(
             const std::string &periodLabel,
             const std::vector<MonthlyEntry> &entries,
+            double totalSeconds,
             const std::wstring &htmlPath,
             const std::map<std::string, std::string> &artMap = {},
-            bool isSmartphone = false);
-
-        // Launch chrome-headless.exe to convert htmlPath → pngPath.
-        // chromePath: full path to chrome-headless.exe (may be empty = return error string)
-        static std::string exportPng(
-            const std::string &chromePath,
-            const std::wstring &htmlPath,
-            const std::wstring &pngPath);
-
-    private:
-        // Get actual page height by running Chrome headless to read HTML
-        static int getPageHeight(
-            const std::string &chromePath,
-            const std::wstring &htmlPath);
+            bool isSmartphone = false,
+            size_t trackLimit = 0);
     };
 
 } // namespace fms

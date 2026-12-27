@@ -1,6 +1,8 @@
 #include "stdafx.h"
 #include "report_exporter.h"
 #include "preferences.h"
+#include "report_selection.h"
+#include "art_thumbnail.h"
 
 namespace fms
 {
@@ -87,6 +89,87 @@ namespace fms
     }
 
     // ---------------------------------------------------------------------------
+    // Helper: album art as data URIs. Tracks of one album usually share the same
+    // picture, so each distinct picture is converted only once.
+    // ---------------------------------------------------------------------------
+    class ArtEncoder
+    {
+    public:
+        const std::string &encode(const album_art_data_ptr &data)
+        {
+            const auto hash = hasher_md5::get()->process_single(data->get_ptr(), data->get_size());
+            auto it = m_uris.find(hash);
+            if (it == m_uris.end())
+            {
+                const std::string thumbnail = makeArtThumbnail(data->get_ptr(), data->get_size());
+                it = m_uris.emplace(hash, "data:image/jpeg;base64," +
+                                              (thumbnail.empty() ? base64_encode(data->get_ptr(), data->get_size())
+                                                                 : base64_encode(thumbnail.data(), thumbnail.size())))
+                         .first;
+            }
+            return it->second;
+        }
+
+    private:
+        std::map<hasher_md5_result, std::string> m_uris;
+    };
+
+    // ---------------------------------------------------------------------------
+    // Helper: library lookup by title and artist (case-insensitive). Built on first
+    // use, so the tags of the whole library are read at most once per export.
+    // ---------------------------------------------------------------------------
+    class LibraryIndex
+    {
+    public:
+        struct Item
+        {
+            metadb_handle_ptr handle;
+            std::string title, artist, album;
+        };
+
+        explicit LibraryIndex(const metadb_handle_list &items) : m_items(items) {}
+
+        // Candidates in library order
+        const std::vector<Item> &find(const std::string &title, const std::string &artist)
+        {
+            if (!m_built)
+                build();
+            static const std::vector<Item> none;
+            const auto it = m_index.find(makeKey(title, artist));
+            return it == m_index.end() ? none : it->second;
+        }
+
+    private:
+        static std::string makeKey(const std::string &title, const std::string &artist)
+        {
+            std::string key = title + '\0' + artist;
+            for (char &c : key)
+                c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+            return key;
+        }
+
+        void build()
+        {
+            m_built = true;
+            for (t_size i = 0; i < m_items.get_count(); ++i)
+            {
+                metadb_info_container::ptr container;
+                if (!m_items[i]->get_info_ref(container))
+                    continue;
+                const file_info &info = container->info();
+                Item item{m_items[i], trimString(info.meta_get("TITLE", 0)),
+                          trimString(info.meta_get("ARTIST", 0)), trimString(info.meta_get("ALBUM", 0))};
+                std::string key = makeKey(item.title, item.artist);
+                m_index[std::move(key)].push_back(std::move(item));
+            }
+        }
+
+        const metadb_handle_list &m_items;
+        bool m_built = false;
+        std::map<std::string, std::vector<Item>> m_index;
+    };
+
+    // ---------------------------------------------------------------------------
     // Album art collection (must be called on main thread)
     // ---------------------------------------------------------------------------
     std::map<std::string, std::string> ReportExporter::collectArt(
@@ -111,8 +194,15 @@ namespace fms
                 console::printf("[fms] Failed to load library items: %s", ex.what());
             }
 
+            LibraryIndex library(allItems);
+            ArtEncoder encoder;
+
             for (const auto &e : entries)
             {
+                // Entries can share a track key; one picture is enough
+                if (artMap.count(e.track_crc) != 0)
+                    continue;
+
                 metadb_handle_ptr h;
 
                 // Step 1: Try to create handle from stored path, but verify file exists
@@ -159,24 +249,15 @@ namespace fms
                     std::string searchArtist = trimString(e.artist.c_str());
                     std::string searchAlbum = trimString(e.album.c_str());
 
+                    const auto &candidates = library.find(searchTitle, searchArtist);
+
                     // First pass: exact match with trimmed strings
-                    for (t_size i = 0; i < allItems.get_count(); ++i)
+                    for (const auto &item : candidates)
                     {
-                        metadb_handle_ptr item = allItems[i];
-                        file_info_impl fi;
-                        if (!item->get_info(fi))
-                            continue;
-
-                        std::string itemTitle = trimString(fi.meta_get("TITLE", 0));
-                        std::string itemArtist = trimString(fi.meta_get("ARTIST", 0));
-                        std::string itemAlbum = trimString(fi.meta_get("ALBUM", 0));
-
-                        if (itemTitle == searchTitle &&
-                            itemArtist == searchArtist &&
-                            itemAlbum == searchAlbum)
+                        if (item.title == searchTitle && item.artist == searchArtist && item.album == searchAlbum)
                         {
-                            h = item;
-                            console::printf("[fms] Found exact match in library: %s", item->get_path());
+                            h = item.handle;
+                            console::printf("[fms] Found exact match in library: %s", h->get_path());
                             break;
                         }
                     }
@@ -184,23 +265,12 @@ namespace fms
                     // Second pass: case-insensitive match if exact match failed
                     if (!h.is_valid())
                     {
-                        for (t_size i = 0; i < allItems.get_count(); ++i)
+                        for (const auto &item : candidates)
                         {
-                            metadb_handle_ptr item = allItems[i];
-                            file_info_impl fi;
-                            if (!item->get_info(fi))
-                                continue;
-
-                            std::string itemTitle = trimString(fi.meta_get("TITLE", 0));
-                            std::string itemArtist = trimString(fi.meta_get("ARTIST", 0));
-                            std::string itemAlbum = trimString(fi.meta_get("ALBUM", 0));
-
-                            if (caseInsensitiveMatch(itemTitle, searchTitle) &&
-                                caseInsensitiveMatch(itemArtist, searchArtist) &&
-                                caseInsensitiveMatch(itemAlbum, searchAlbum))
+                            if (caseInsensitiveMatch(item.album, searchAlbum))
                             {
-                                h = item;
-                                console::printf("[fms] Found case-insensitive match in library: %s", item->get_path());
+                                h = item.handle;
+                                console::printf("[fms] Found case-insensitive match in library: %s", h->get_path());
                                 break;
                             }
                         }
@@ -230,9 +300,7 @@ namespace fms
                         if (data.is_valid() && data->get_size() > 0)
                         {
                             // Successfully got album art
-                            std::string dataUri = "data:image/jpeg;base64," +
-                                                  base64_encode(data->get_ptr(), data->get_size());
-                            artMap[e.track_crc] = dataUri;
+                            artMap[e.track_crc] = encoder.encode(data);
                             console::printf("[fms] Got album art for: %s (%u bytes)", e.title.c_str(), (unsigned)data->get_size());
                             artObtained = true;
                         }
@@ -269,23 +337,18 @@ namespace fms
                     std::string searchArtist = trimString(e.artist.c_str());
 
                     // Search for alternative tracks with same title and artist (possibly different album)
-                    for (t_size i = 0; i < allItems.get_count() && !artObtained; ++i)
+                    for (const auto &alt : library.find(searchTitle, searchArtist))
                     {
-                        metadb_handle_ptr altItem = allItems[i];
-                        file_info_impl fi;
-                        if (!altItem->get_info(fi))
-                            continue;
-
-                        std::string itemTitle = trimString(fi.meta_get("TITLE", 0));
-                        std::string itemArtist = trimString(fi.meta_get("ARTIST", 0));
+                        if (artObtained)
+                            break;
 
                         // Match on title and artist only, ignore album
-                        if (itemTitle == searchTitle && itemArtist == searchArtist)
+                        if (alt.title == searchTitle && alt.artist == searchArtist)
                         {
                             try
                             {
                                 metadb_handle_list handles;
-                                handles.add_item(altItem);
+                                handles.add_item(alt.handle);
                                 pfc::list_single_ref_t<GUID> types(album_art_ids::cover_front);
                                 auto inst = aam->open(handles, types, abort);
 
@@ -295,9 +358,7 @@ namespace fms
                                     if (data.is_valid() && data->get_size() > 0)
                                     {
                                         // Got album art from alternative track
-                                        std::string dataUri = "data:image/jpeg;base64," +
-                                                              base64_encode(data->get_ptr(), data->get_size());
-                                        artMap[e.track_crc] = dataUri;
+                                        artMap[e.track_crc] = encoder.encode(data);
                                         console::printf("[fms] Got album art from fallback (alt album): %s (%u bytes)",
                                                         e.title.c_str(), (unsigned)data->get_size());
                                         artObtained = true;
@@ -338,6 +399,7 @@ namespace fms
         std::string GenerateSmartphoneHtml(
             const std::string &periodLabel,
             const std::vector<MonthlyEntry> &entries,
+            double totalSeconds,
             const std::wstring &htmlPath,
             const std::map<std::string, std::string> &artMap)
         {
@@ -680,42 +742,15 @@ h1 {
 
             // Calculate statistics
             int64_t totalPlaycount = 0;
-            double totalSeconds = 0.0;
-            std::string topArtist;
-            int64_t topArtistPlays = 0;
-            std::string topArtistCrc;
-
-            // Aggregate stats
-            std::map<std::string, int64_t> artistPlays;
             for (const auto &e : entries)
             {
                 totalPlaycount += e.playcount;
-                totalSeconds += e.total_time_seconds;
-                artistPlays[e.artist] += e.playcount;
             }
 
-            // Find top artist
-            for (const auto &[artist, plays] : artistPlays)
-            {
-                if (plays > topArtistPlays)
-                {
-                    topArtistPlays = plays;
-                    topArtist = artist;
-                }
-            }
-
-            // Find album art for top artist
-            if (!topArtist.empty())
-            {
-                for (const auto &e : entries)
-                {
-                    if (e.artist == topArtist)
-                    {
-                        topArtistCrc = e.track_crc;
-                        break;
-                    }
-                }
-            }
+            const auto artistVec = rankArtists(entries);
+            const std::string topArtist = artistVec.empty() ? "" : artistVec.front().first;
+            const int64_t topArtistPlays = artistVec.empty() ? 0 : artistVec.front().second.totalPlays;
+            const std::string topArtistCrc = artistVec.empty() ? "" : artistVec.front().second.topTrackCrc;
 
             // Statistics cards
             {
@@ -793,42 +828,12 @@ h1 {
                     auto placeholder = topArtistDiv.append_child("div");
                     placeholder.append_attribute("class") = "top-artist-art";
                     placeholder.append_attribute("style") = "background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);";
+                    placeholder.text().set(""); // forces </div>; browsers ignore the "/" in <div/>
                 }
             }
 
             // Artist Ranking (Top 5)
             {
-                // Aggregate plays by artist
-                struct ArtistInfo
-                {
-                    int64_t totalPlays = 0;
-                    std::string topTrackCrc;
-                    int64_t topTrackPlays = 0;
-                };
-                std::map<std::string, ArtistInfo> artistMap;
-
-                for (const auto &e : entries)
-                {
-                    auto &info = artistMap[e.artist];
-                    info.totalPlays += e.playcount;
-
-                    if (e.playcount > info.topTrackPlays)
-                    {
-                        info.topTrackPlays = e.playcount;
-                        info.topTrackCrc = e.track_crc;
-                    }
-                }
-
-                // Sort by total playcount
-                std::vector<std::pair<std::string, ArtistInfo>> artistVec;
-                for (const auto &[artist, info] : artistMap)
-                {
-                    artistVec.push_back({artist, info});
-                }
-                std::sort(artistVec.begin(), artistVec.end(),
-                          [](const auto &a, const auto &b)
-                          { return a.second.totalPlays > b.second.totalPlays; });
-
                 // Display top 5 artists
                 if (!artistVec.empty())
                 {
@@ -844,7 +849,7 @@ h1 {
                     int count = 0;
                     for (const auto &[artist, info] : artistVec)
                     {
-                        if (++count > 5)
+                        if (++count > static_cast<int>(kSmartphoneArtistLimit))
                             break;
 
                         auto item = artistList.append_child("div");
@@ -870,6 +875,7 @@ h1 {
                             auto placeholder = item.append_child("div");
                             placeholder.append_attribute("class") = "artist-avatar";
                             placeholder.append_attribute("style") = "background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);";
+                            placeholder.text().set(""); // forces </div>; browsers ignore the "/" in <div/>
                         }
 
                         auto info_div = item.append_child("div");
@@ -889,11 +895,6 @@ h1 {
 
             // Top Tracks (limit to top 10)
             {
-                std::vector<MonthlyEntry> sortedEntries = entries;
-                std::sort(sortedEntries.begin(), sortedEntries.end(),
-                          [](const auto &a, const auto &b)
-                          { return a.playcount > b.playcount; });
-
                 auto tracksDiv = container.append_child("div");
                 tracksDiv.append_attribute("class") = "tracks-section";
 
@@ -901,11 +902,8 @@ h1 {
                 h2.text().set("Top Tracks");
 
                 int rank = 1;
-                for (const auto &e : sortedEntries)
+                for (const auto &e : topTracks(entries, kSmartphoneTrackLimit))
                 {
-                    if (rank > 10)
-                        break;
-
                     auto item = tracksDiv.append_child("div");
                     item.append_attribute("class") = "track-item";
 
@@ -929,6 +927,7 @@ h1 {
                         auto placeholder = item.append_child("div");
                         placeholder.append_attribute("class") = "track-art";
                         placeholder.append_attribute("style") = "background: linear-gradient(135deg, #f5f7fa 0%, #c3cfe2 100%);";
+                        placeholder.text().set(""); // forces </div>; browsers ignore the "/" in <div/>
                     }
 
                     // Track info
@@ -980,15 +979,20 @@ h1 {
     std::string ReportExporter::exportHtml(
         const std::string &periodLabel,
         const std::vector<MonthlyEntry> &entries,
+        double totalSeconds,
         const std::wstring &htmlPath,
         const std::map<std::string, std::string> &artMap,
-        bool isSmartphone)
+        bool isSmartphone,
+        size_t trackLimit)
     {
         // For smartphone format, use a separate implementation
         if (isSmartphone)
         {
-            return GenerateSmartphoneHtml(periodLabel, entries, htmlPath, artMap);
+            return GenerateSmartphoneHtml(periodLabel, entries, totalSeconds, htmlPath, artMap);
         }
+
+        // Totals and artist ranking use every entry; only the track cards are limited
+        const std::vector<MonthlyEntry> listedEntries = topTracks(entries, trackLimit);
 
         pugi::xml_document doc;
 
@@ -1215,54 +1219,6 @@ h1 {
 }
 )CSS");
 
-        // JavaScript to detect page height for full-page screenshot
-        auto script = head.append_child("script");
-        script.text().set(R"JS(
-window.addEventListener('load', function() {
-    // Wait for all images to load
-    var images = document.getElementsByTagName('img');
-    var loaded = 0;
-    var total = images.length;
-    
-    function checkComplete() {
-        if (loaded >= total) {
-            // Get actual content height using container
-            var container = document.querySelector('.container');
-            var body = document.body;
-            var bodyStyle = window.getComputedStyle(body);
-            var paddingTop = parseFloat(bodyStyle.paddingTop);
-            var paddingBottom = parseFloat(bodyStyle.paddingBottom);
-            
-            // Calculate total height: container height + body padding
-            var containerHeight = container ? container.offsetHeight : body.scrollHeight;
-            var height = Math.ceil(containerHeight + paddingTop + paddingBottom);
-            
-            document.title = 'HEIGHT:' + height;
-        }
-    }
-    
-    if (total === 0) {
-        checkComplete();
-    } else {
-        for (var i = 0; i < total; i++) {
-            if (images[i].complete) {
-                loaded++;
-            } else {
-                images[i].addEventListener('load', function() {
-                    loaded++;
-                    checkComplete();
-                });
-                images[i].addEventListener('error', function() {
-                    loaded++;
-                    checkComplete();
-                });
-            }
-        }
-        checkComplete();
-    }
-});
-)JS");
-
         // <body>
         auto body = html.append_child("body");
         auto container = body.append_child("div");
@@ -1276,12 +1232,6 @@ window.addEventListener('load', function() {
 
         // Total playback time
         {
-            double totalSeconds = 0.0;
-            for (const auto &e : entries)
-            {
-                totalSeconds += e.total_time_seconds;
-            }
-
             int hours = static_cast<int>(totalSeconds / 3600);
             int minutes = static_cast<int>((totalSeconds - hours * 3600) / 60);
             int seconds = static_cast<int>(totalSeconds - hours * 3600 - minutes * 60);
@@ -1291,41 +1241,19 @@ window.addEventListener('load', function() {
 
             std::string timeText = "Total Listening Time: " + std::to_string(hours) + "h " + std::to_string(minutes) + "m " + std::to_string(seconds) + "s";
             stats.text().set(timeText.c_str());
+
+            if (listedEntries.size() < entries.size())
+            {
+                auto note = container.append_child("div");
+                note.append_attribute("style") = "text-align: center; margin: -1rem 0 1.5rem; font-size: 0.9rem; color: rgba(255,255,255,0.75);";
+                std::string noteText = "Showing top " + std::to_string(listedEntries.size()) + " of " + std::to_string(entries.size()) + " tracks";
+                note.text().set(noteText.c_str());
+            }
         }
 
         // Artist Ranking (Top 10)
         {
-            // Aggregate plays by artist and track their most played song
-            struct ArtistInfo
-            {
-                int64_t totalPlays = 0;
-                std::string topTrackCrc;
-                int64_t topTrackPlays = 0;
-            };
-            std::map<std::string, ArtistInfo> artistMap;
-
-            for (const auto &e : entries)
-            {
-                auto &info = artistMap[e.artist];
-                info.totalPlays += e.playcount;
-
-                // Track the most played song for this artist
-                if (e.playcount > info.topTrackPlays)
-                {
-                    info.topTrackPlays = e.playcount;
-                    info.topTrackCrc = e.track_crc;
-                }
-            }
-
-            // Sort by total playcount descending
-            std::vector<std::pair<std::string, ArtistInfo>> artistVec;
-            for (const auto &[artist, info] : artistMap)
-            {
-                artistVec.push_back({artist, info});
-            }
-            std::sort(artistVec.begin(), artistVec.end(),
-                      [](const auto &a, const auto &b)
-                      { return a.second.totalPlays > b.second.totalPlays; });
+            const auto artistVec = rankArtists(entries);
 
             // Display top 10 artists
             if (!artistVec.empty())
@@ -1345,7 +1273,7 @@ window.addEventListener('load', function() {
                 int count = 0;
                 for (const auto &[artist, info] : artistVec)
                 {
-                    if (++count > 10)
+                    if (++count > static_cast<int>(kDesktopArtistLimit))
                         break;
 
                     auto td = tr.append_child("td");
@@ -1366,6 +1294,7 @@ window.addEventListener('load', function() {
                         auto placeholder = td.append_child("div");
                         placeholder.append_attribute("class") = "artist-avatar";
                         placeholder.append_attribute("style") = "background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);";
+                        placeholder.text().set(""); // forces </div>; browsers ignore the "/" in <div/>
                     }
 
                     auto nameDiv = td.append_child("div");
@@ -1385,7 +1314,7 @@ window.addEventListener('load', function() {
         grid.append_attribute("class") = "grid";
 
         int rank = 1;
-        for (const auto &e : entries)
+        for (const auto &e : listedEntries)
         {
             // Card
             auto card = grid.append_child("div");
@@ -1456,158 +1385,6 @@ window.addEventListener('load', function() {
             std::string errPath = pfc::stringcvt::string_utf8_from_wide(htmlPath.c_str());
             return "Failed to write HTML file: " + errPath;
         }
-        return "";
-    }
-
-    // ---------------------------------------------------------------------------
-    // PNG via chrome-headless
-    // ---------------------------------------------------------------------------
-    int ReportExporter::getPageHeight(
-        const std::string &chromePath,
-        const std::wstring &htmlPath)
-    {
-        if (chromePath.empty())
-            return 10000; // Default fallback height
-
-        std::wstring fileUrl = L"file:///";
-        {
-            std::wstring fwd = htmlPath;
-            for (auto &c : fwd)
-                if (c == L'\\')
-                    c = L'/';
-            fileUrl += fwd;
-        }
-
-        std::wstring wChrome = pfc::stringcvt::string_wide_from_utf8(chromePath.c_str());
-
-        // Use --dump-dom to get HTML with updated title containing height
-        std::wstring tempOut = htmlPath + L".dump";
-        std::wstring wCmd = L"\"" + wChrome + L"\""
-                                              L" --headless --disable-gpu"
-                                              L" --dump-dom"
-                                              L" --virtual-time-budget=10000"
-                                              L" --run-all-compositor-stages-before-draw"
-                                              L" \"" +
-                            fileUrl + L"\" > \"" + tempOut + L"\"";
-
-        STARTUPINFOW si{};
-        si.cb = sizeof(si);
-        si.dwFlags = STARTF_USESHOWWINDOW;
-        si.wShowWindow = SW_HIDE;
-        PROCESS_INFORMATION pi{};
-
-        // Use cmd.exe to handle output redirection
-        std::wstring cmdLine = L"cmd.exe /C \"" + wCmd + L"\"";
-        if (!CreateProcessW(nullptr, &cmdLine[0], nullptr, nullptr, FALSE,
-                            CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
-        {
-            return 10000; // Fallback on error
-        }
-
-        WaitForSingleObject(pi.hProcess, 30000);
-        CloseHandle(pi.hProcess);
-        CloseHandle(pi.hThread);
-
-        // Read dumped HTML and extract height from title
-        int height = 10000; // Default
-        HANDLE hFile = CreateFileW(tempOut.c_str(), GENERIC_READ, FILE_SHARE_READ,
-                                   nullptr, OPEN_EXISTING, 0, nullptr);
-        if (hFile != INVALID_HANDLE_VALUE)
-        {
-            DWORD fileSize = GetFileSize(hFile, nullptr);
-            if (fileSize > 0 && fileSize < 50 * 1024 * 1024) // Max 50MB
-            {
-                std::vector<char> buffer(fileSize + 1);
-                DWORD bytesRead = 0;
-                if (ReadFile(hFile, buffer.data(), fileSize, &bytesRead, nullptr))
-                {
-                    buffer[bytesRead] = '\0';
-                    std::string html(buffer.data());
-
-                    // Extract height from <title>HEIGHT:12345</title>
-                    size_t pos = html.find("<title>HEIGHT:");
-                    if (pos != std::string::npos)
-                    {
-                        pos += 14; // Length of "<title>HEIGHT:"
-                        size_t endPos = html.find("</title>", pos);
-                        if (endPos != std::string::npos)
-                        {
-                            std::string heightStr = html.substr(pos, endPos - pos);
-                            try
-                            {
-                                int parsedHeight = std::stoi(heightStr);
-                                if (parsedHeight > 0 && parsedHeight < 50000)
-                                {
-                                    height = parsedHeight + 50; // Add small padding
-                                }
-                            }
-                            catch (...)
-                            {
-                                // Keep default
-                            }
-                        }
-                    }
-                }
-            }
-            CloseHandle(hFile);
-            DeleteFileW(tempOut.c_str()); // Clean up temp file
-        }
-
-        return height;
-    }
-
-    std::string ReportExporter::exportPng(
-        const std::string &chromePath,
-        const std::wstring &htmlPath,
-        const std::wstring &pngPath)
-    {
-        if (chromePath.empty())
-            return "chrome-headless.exe path is not configured in Preferences.";
-
-        // Get actual page height dynamically
-        int pageHeight = getPageHeight(chromePath, htmlPath);
-
-        // 3508px width (A4 landscape @ 300dpi), dynamic height for full page capture
-        std::wstring fileUrl = L"file:///";
-        {
-            // Convert backslashes
-            std::wstring fwd = htmlPath;
-            for (auto &c : fwd)
-                if (c == L'\\')
-                    c = L'/';
-            fileUrl += fwd;
-        }
-
-        std::wstring wChrome = pfc::stringcvt::string_wide_from_utf8(chromePath.c_str());
-        std::wstring windowSize = L"--window-size=3508," + std::to_wstring(pageHeight);
-        std::wstring wCmd = L"\"" + wChrome + L"\""
-                                              L" --headless --disable-gpu"
-                                              L" --run-all-compositor-stages-before-draw"
-                                              L" --virtual-time-budget=10000"
-                                              L" --screenshot=\"" +
-                            pngPath + L"\""
-                                      L" " +
-                            windowSize +
-                            L" \"" + fileUrl + L"\"";
-
-        STARTUPINFOW si{};
-        si.cb = sizeof(si);
-        PROCESS_INFORMATION pi{};
-        if (!CreateProcessW(nullptr, &wCmd[0], nullptr, nullptr, FALSE,
-                            CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
-        {
-            DWORD err = GetLastError();
-            return "CreateProcess failed (error " + std::to_string(err) + ")";
-        }
-
-        WaitForSingleObject(pi.hProcess, 120000); // wait up to 120 s for large pages
-        DWORD exitCode = 0;
-        GetExitCodeProcess(pi.hProcess, &exitCode);
-        CloseHandle(pi.hProcess);
-        CloseHandle(pi.hThread);
-
-        if (exitCode != 0)
-            return "chrome-headless exited with code " + std::to_string(exitCode);
         return "";
     }
 

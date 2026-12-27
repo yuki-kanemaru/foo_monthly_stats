@@ -7,7 +7,7 @@ DECLARE_COMPONENT_VERSION(
     FMS_VERSION,
     "foo_monthly_stats\n"
     "Visualizes monthly play counts for foobar2000 1.6+\n"
-    "License: BSD-2-Clause\n"
+    "License: MIT\n"
     "https://github.com/shirafukayayoi/foo_monthly_stats");
 
 VALIDATE_COMPONENT_FILENAME("foo_monthly_stats.dll");

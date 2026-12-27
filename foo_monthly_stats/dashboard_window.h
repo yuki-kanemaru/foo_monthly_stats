@@ -20,6 +20,8 @@ namespace fms
         // Only anchored to bottom (snapBottom=1), positions and widths are fixed
         {IDC_BTN_EXPORT, 0, 1, 0, 1},        // fixed left, anchored to bottom
         {IDC_BTN_EXPORT_FORMAT, 0, 1, 0, 1}, // fixed position, anchored to bottom
+        {IDC_STATIC_EXPORT_LIMIT, 0, 1, 0, 1}, // fixed position, anchored to bottom
+        {IDC_COMBO_EXPORT_LIMIT, 0, 1, 0, 1},  // fixed position, anchored to bottom
         {IDC_BTN_PREFERENCES, 0, 1, 0, 1},   // fixed position, anchored to bottom
         {IDC_STATIC_STATUS, 0, 1, 0, 1},     // fixed position, anchored to bottom
     };
@@ -44,7 +46,7 @@ namespace fms
         };
 
         // Constructor: Initialize m_resizer with resize parameters
-        DashboardWindow() : m_resizer(dashboardResizeParams, CRect(300, 150, 0, 0)) {}
+        DashboardWindow() : m_resizer(dashboardResizeParams, CRect(365, 150, 0, 0)) {}
 
         static void Open(); // Creates or activates the singleton window
         static void Close();
@@ -61,10 +63,13 @@ namespace fms
         COMMAND_HANDLER_EX(IDC_BTN_DELETE, BN_CLICKED, OnDelete)
         COMMAND_HANDLER_EX(IDC_BTN_RESET, BN_CLICKED, OnReset)
         COMMAND_HANDLER_EX(IDC_BTN_EXPORT_FORMAT, BN_CLICKED, OnToggleExportFormat)
+        COMMAND_HANDLER_EX(IDC_COMBO_EXPORT_LIMIT, CBN_SELCHANGE, OnExportLimitChanged)
         COMMAND_HANDLER_EX(IDC_BTN_EXPORT, BN_CLICKED, OnExport)
         COMMAND_HANDLER_EX(IDC_BTN_PREFERENCES, BN_CLICKED, OnPreferences)
         NOTIFY_HANDLER_EX(IDC_LIST_TRACKS, LVN_COLUMNCLICK, OnColumnClick)
         END_MSG_MAP()
+
+        void OnFinalMessage(HWND) override; // deletes the object
 
     private:
         BOOL OnInitDialog(CWindow, LPARAM);
@@ -77,19 +82,24 @@ namespace fms
         void OnDelete(UINT, int, CWindow);
         void OnReset(UINT, int, CWindow);
         void OnToggleExportFormat(UINT, int, CWindow);
+        void OnExportLimitChanged(UINT, int, CWindow);
         void OnExport(UINT, int, CWindow);
         void OnPreferences(UINT, int, CWindow);
         LRESULT OnColumnClick(LPNMHDR);
 
         void SetupListColumns();
         void Populate();
+        void SortEntries();
+        void FillList();
         void UpdatePeriodLabel();
         void SetStatus(const char *msg);
+        void SetupExportLimitCombo();
         void UpdateExportFormatButton();
 
         ViewMode m_viewMode = MONTH;
         std::string m_period; // "YYYY-MM", "YYYY", or "YYYY-MM-DD"
         std::vector<MonthlyEntry> m_entries;
+        double m_totalSeconds = 0; // whole period, including skipped tracks
         int m_sortCol = 4; // default: sort by plays
         bool m_sortAsc = false;
         bool m_exportFormatIsSmartphone = false; // Toggle between Desktop and Smartphone HTML export
